@@ -279,8 +279,10 @@ struct TB_Node {
     uint16_t input_cap;
     uint16_t input_count;
 
-    uint16_t user_cap;
-    uint16_t user_count;
+    // Keep in step with Cuik/include/tb.h. The XML entity switch exceeds
+    // 65535 users of the frame pointer.
+    uint32_t user_cap;
+    uint32_t user_count;
 
     // makes it easier to track in graph walks
     uint32_t gvn;
@@ -293,6 +295,9 @@ struct TB_Node {
     //   stuff it's either gonna be like trad compiler stuff, Cnile, LLVM or Cliff that's
     //   just how i learned :p
     TB_Node** inputs;
+    // Keep in step with Cuik/include/tb.h. Index of this edge in the
+    // input's user array, so removal stays O(1).
+    uint32_t* use_pos;
 
     char extra[];
 };
@@ -953,6 +958,7 @@ TB_API TB_Node* tb_builder_binop_int(TB_GraphBuilder* g, int type, TB_Node* a, T
 // Returns the low half (proj 0) and stores the high half (proj 1) into *out_hi.
 TB_API TB_Node* tb_builder_umulpair(TB_GraphBuilder* g, TB_Node* a, TB_Node* b, TB_Node** out_hi);
 TB_API TB_Node* tb_builder_binop_float(TB_GraphBuilder* g, int type, TB_Node* a, TB_Node* b);
+TB_API TB_Node* tb_builder_fma(TB_GraphBuilder* g, TB_Node* a, TB_Node* b, TB_Node* c);
 
 TB_API TB_Node* tb_builder_select(TB_GraphBuilder* g, TB_Node* cond, TB_Node* a, TB_Node* b);
 TB_API TB_Node* tb_builder_cast(TB_GraphBuilder* g, TB_DataType dt, int type, TB_Node* src);

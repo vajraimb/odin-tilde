@@ -272,11 +272,21 @@ gb_internal cgValue cg_builtin_raw_data(cgProcedure *p, cgValue const &value) {
 gb_internal cgValue cg_builtin_min(cgProcedure *p, Type *t, cgValue x, cgValue y) {
 	x = cg_emit_conv(p, x, t);
 	y = cg_emit_conv(p, y, t);
+	// arm64 scalar min matches LLVM's llvm.minnum (fminnm). x64's FMIN
+	// isel drops the second operand, so it keeps the compare-select.
+	i64 sz = type_size_of(t);
+	if (build_context.metrics.arch == TargetArch_arm64 && is_type_float(t) && (sz == 4 || sz == 8)) {
+		return cg_value(tb_inst_fmin(p->func, x.node, y.node), t);
+	}
 	return cg_emit_select(p, cg_emit_comp(p, Token_Lt, x, y), x, y);
 }
 gb_internal cgValue cg_builtin_max(cgProcedure *p, Type *t, cgValue x, cgValue y) {
 	x = cg_emit_conv(p, x, t);
 	y = cg_emit_conv(p, y, t);
+	i64 sz = type_size_of(t);
+	if (build_context.metrics.arch == TargetArch_arm64 && is_type_float(t) && (sz == 4 || sz == 8)) {
+		return cg_value(tb_inst_fmax(p->func, x.node, y.node), t);
+	}
 	return cg_emit_select(p, cg_emit_comp(p, Token_Gt, x, y), x, y);
 }
 
@@ -326,6 +336,10 @@ gb_internal cgValue cg_builtin_abs(cgProcedure *p, cgValue const &x) {
 
 	TB_DataType dt = cg_data_type(x.type);
 	GB_ASSERT(!TB_IS_VOID_TYPE(dt));
+	if (build_context.metrics.arch == TargetArch_arm64 &&
+	    (dt.type == TB_TAG_F32 || dt.type == TB_TAG_F64) && !TB_IS_VECTOR_TYPE(dt)) {
+		return cg_value(tb_inst_fabs(p->func, x.node), x.type);
+	}
 	TB_Node *zero = nullptr;
 	if (dt.type == TB_TAG_F32) {
 		zero = tb_inst_float32(p->func, 0);
@@ -982,6 +996,422 @@ gb_internal cgValue cg_build_builtin_simd_proc(cgProcedure *p, Ast *expr, Builti
 
 
 
+static cgValue cg_runtime_proc(cgProcedure *p, char const *name) {
+	AstPackage *pkg = p->module->info->runtime_package;
+	u32 hash = 0;
+	InternedString interned = string_interner_insert(make_string_c(name), 0, &hash);
+	Entity *e = scope_lookup_current(pkg->scope, interned, hash);
+	GB_ASSERT(e != nullptr);
+	return cg_find_procedure_value_from_entity(p->module, e);
+}
+
+static cgValue cg_objc_sel(cgProcedure *p, String name) {
+	auto args = slice_make<cgValue>(temporary_allocator(), 1);
+	args[0] = cg_const_value(p, t_cstring, exact_value_string(name));
+	return cg_emit_runtime_call(p, "sel_registerName", args);
+}
+
+static cgValue cg_objc_class(cgProcedure *p, String name) {
+	auto args = slice_make<cgValue>(temporary_allocator(), 1);
+	args[0] = cg_const_value(p, t_cstring, exact_value_string(name));
+	return cg_emit_runtime_call(p, "objc_lookUpClass", args);
+}
+
+static cgValue cg_runtime_global(cgProcedure *p, char const *name) {
+	AstPackage *pkg = p->module->info->runtime_package;
+	u32 hash = 0;
+	InternedString interned = string_interner_insert(make_string_c(name), 0, &hash);
+	Entity *e = scope_lookup_current(pkg->scope, interned, hash);
+	GB_ASSERT(e != nullptr);
+	return cg_find_value_from_entity(p->module, e);
+}
+
+static void cg_global_poke(TB_Module *mod, TB_Global *g, isize offset, void const *src, isize size) {
+	void *dst = tb_global_add_region(mod, g, cast(size_t)offset, cast(size_t)size);
+	gb_memcopy(dst, src, size);
+}
+
+static cgValue cg_objc_loaded_param(cgProcedure *p, isize index) {
+	Entity *e = p->type->Proc.params->Tuple.variables[index];
+	cgAddr *found = map_get(&p->variable_map, e);
+	GB_ASSERT(found != nullptr);
+	return cg_addr_load(p, *found);
+}
+
+static bool cg_objc_capture_is_block(cgModule *m, Type *type) {
+	Type *block_base = find_core_type(m->info->checker, str_lit("Objc_Block"));
+	if (block_base == nullptr) {
+		return false;
+	}
+	Type *base = base_type(type_deref(type));
+	if (base->kind != Type_Struct) {
+		return false;
+	}
+	while (is_type_polymorphic_record_specialized(base)) {
+		if (base->Struct.polymorphic_parent) {
+			base = base->Struct.polymorphic_parent;
+			if (base == block_base) {
+				return true;
+			}
+			base = base_type(base);
+			if (base->kind != Type_Struct) {
+				return false;
+			}
+		} else {
+			break;
+		}
+	}
+	return false;
+}
+
+// Apple block literal: isa, flags, reserved, invoke, descriptor, then an
+// optional by-value context, then by-copy captures. Byte offsets, because
+// the literal is not an Odin struct.
+struct cgObjCBlockLayout {
+	i64 isa, flags, reserved, invoke, descriptor;
+	i64 context; // -1 when the handler is not the Odin convention
+	i64 total;
+	Slice<i64> capture;
+};
+
+static i64 cg_objc_place(i64 *off, i64 size, i64 align) {
+	if (align < 1) align = 1;
+	*off = align_formula(*off, align);
+	i64 at = *off;
+	*off += size;
+	return at;
+}
+
+static cgObjCBlockLayout cg_objc_block_layout(TypeProc *user, Slice<Type *> cap_types) {
+	cgObjCBlockLayout L = {};
+	L.context = -1;
+	i64 off = 0;
+	L.isa        = cg_objc_place(&off, build_context.ptr_size, build_context.ptr_size);
+	L.flags      = cg_objc_place(&off, 4, 4);
+	L.reserved   = cg_objc_place(&off, 4, 4);
+	L.invoke     = cg_objc_place(&off, build_context.ptr_size, build_context.ptr_size);
+	L.descriptor = cg_objc_place(&off, build_context.ptr_size, build_context.ptr_size);
+	if (user->calling_convention == ProcCC_Odin) {
+		L.context = cg_objc_place(&off, type_size_of(t_context), type_align_of(t_context));
+	}
+	L.capture = slice_make<i64>(temporary_allocator(), cap_types.count);
+	for_array(i, cap_types) {
+		L.capture[i] = cg_objc_place(&off, type_size_of(cap_types[i]), type_align_of(cap_types[i]));
+	}
+	L.total = align_formula(off, build_context.max_align);
+	if (L.total < off) L.total = off;
+	return L;
+}
+
+static void cg_objc_block_helpers(cgProcedure *parent, cgObjCBlockLayout const &L, Slice<Type *> cap_types, Slice<isize> objc_caps, cgProcedure **copy_out, cgProcedure **dispose_out) {
+	Type *types[3] = {t_rawptr, t_rawptr, t_i32};
+	Type *copy_params    = alloc_type_tuple_from_field_types(types, 3, false, true);
+	Type *dispose_params = alloc_type_tuple_from_field_types(&types[1], 2, false, true);
+	Type *copy_type    = alloc_type_proc(nullptr, copy_params, 3, nullptr, 0, false, ProcCC_CDecl);
+	Type *dispose_type = alloc_type_proc(nullptr, dispose_params, 2, nullptr, 0, false, ProcCC_CDecl);
+
+	cgProcedure *copy    = cg_procedure_create_dummy(parent->module, cg_generated_name(parent->module, parent, "objc_block_copy"), copy_type, TB_LINKAGE_PRIVATE);
+	cgProcedure *dispose = cg_procedure_create_dummy(parent->module, cg_generated_name(parent->module, parent, "objc_block_dispose"), dispose_type, TB_LINKAGE_PRIVATE);
+
+	const i32 BLOCK_FIELD_IS_OBJECT = 3;
+	const i32 BLOCK_FIELD_IS_BLOCK  = 7;
+
+	// One body at a time: tb_inst_* follows the builder cg_procedure_begin pushed.
+	cg_procedure_begin(copy);
+	for (isize index : objc_caps) {
+		i64 off = L.capture[index];
+		Type *field_type = cap_types[index];
+		i32 flag = cg_objc_capture_is_block(parent->module, field_type) ? BLOCK_FIELD_IS_BLOCK : BLOCK_FIELD_IS_OBJECT;
+		cgValue dst_blk = cg_objc_loaded_param(copy, 0);
+		cgValue src_blk = cg_objc_loaded_param(copy, 1);
+		TB_Node *dst_field = tb_inst_member_access(copy->func, dst_blk.node, off);
+		TB_Node *src_field = tb_inst_member_access(copy->func, src_blk.node, off);
+		cgValue src_obj = cg_emit_conv(copy, cg_emit_load(copy, cg_value(src_field, alloc_type_pointer(field_type))), t_rawptr);
+		auto copy_args = slice_make<cgValue>(temporary_allocator(), 3);
+		copy_args[0] = cg_value(dst_field, t_rawptr);
+		copy_args[1] = src_obj;
+		copy_args[2] = cg_const_int(copy, t_i32, flag);
+		cg_emit_runtime_call(copy, "_Block_object_assign", copy_args);
+	}
+	tb_inst_ret(copy->func, 0, nullptr);
+	cg_procedure_end(copy);
+
+	cg_procedure_begin(dispose);
+	for (isize index : objc_caps) {
+		i64 off = L.capture[index];
+		Type *field_type = cap_types[index];
+		i32 flag = cg_objc_capture_is_block(parent->module, field_type) ? BLOCK_FIELD_IS_BLOCK : BLOCK_FIELD_IS_OBJECT;
+		cgValue dis_blk = cg_objc_loaded_param(dispose, 0);
+		TB_Node *dis_field = tb_inst_member_access(dispose->func, dis_blk.node, off);
+		cgValue dis_obj = cg_emit_conv(dispose, cg_emit_load(dispose, cg_value(dis_field, alloc_type_pointer(field_type))), t_rawptr);
+		auto dispose_args = slice_make<cgValue>(temporary_allocator(), 2);
+		dispose_args[0] = dis_obj;
+		dispose_args[1] = cg_const_int(dispose, t_i32, flag);
+		cg_emit_runtime_call(dispose, "_Block_object_dispose", dispose_args);
+	}
+	tb_inst_ret(dispose->func, 0, nullptr);
+	cg_procedure_end(dispose);
+	*copy_out = copy;
+	*dispose_out = dispose;
+}
+
+static cgValue cg_objc_block(cgProcedure *p, Ast *expr) {
+	// Same literal as lb_handle_objc_block. The last argument is the
+	// handler; everything before it is captured by copy.
+	TEMPORARY_ALLOCATOR_GUARD();
+	ast_node(ce, CallExpr, expr);
+	GB_ASSERT(ce->args.count > 0);
+	isize capture_count = ce->args.count - 1;
+
+	Ast *handler = unparen_expr(ce->args[capture_count]);
+	TB_Symbol *user_sym = nullptr;
+	Type *user_type = type_of_expr(handler);
+	if (handler->kind == Ast_ProcLit) {
+		cgProcedure *anon = cg_procedure_generate_anonymous(p->module, handler, p);
+		user_sym = anon->symbol;
+		user_type = anon->type;
+	} else if (handler->kind == Ast_Ident) {
+		Entity *e = handler->Ident.entity.load();
+		cgValue v = cg_find_procedure_value_from_entity(p->module, e);
+		GB_ASSERT(v.kind == cgValue_Symbol);
+		user_sym = v.symbol;
+		user_type = e->type;
+	} else {
+		GB_PANIC("objc_block handler is not a direct procedure");
+	}
+	GB_ASSERT(user_type->kind == Type_Proc);
+	TypeProc *user = &user_type->Proc;
+	GB_ASSERT(user->result_count <= 1);
+	GB_ASSERT(capture_count <= user->param_count);
+
+	auto cap_types = slice_make<Type *>(temporary_allocator(), capture_count);
+	auto cap_values = slice_make<cgValue>(temporary_allocator(), capture_count);
+	auto objc_caps = array_make<isize>(temporary_allocator());
+	isize cap_base = user->param_count - capture_count;
+	for (isize i = 0; i < capture_count; i++) {
+		Type *ct = user->params->Tuple.variables[cap_base + i]->type;
+		cap_types[i] = ct;
+		cap_values[i] = cg_emit_conv(p, cg_build_expr(p, ce->args[i]), ct);
+		if (is_type_pointer(ct) && is_type_objc_object(ct)) {
+			array_add(&objc_caps, i);
+		}
+	}
+	bool has_objc = objc_caps.count > 0;
+	bool is_global = capture_count == 0 && user->calling_convention != ProcCC_Odin;
+	isize forward_count = user->param_count - capture_count;
+	cgObjCBlockLayout L = cg_objc_block_layout(user, cap_types);
+
+	// Invoker: proc "c" (block, forwarded...) -> user result. Captures are
+	// loaded out of the literal and passed after the forwarded arguments.
+	auto inv_params = slice_make<Type *>(temporary_allocator(), forward_count + 1);
+	inv_params[0] = t_rawptr;
+	for (isize i = 0; i < forward_count; i++) {
+		inv_params[i + 1] = user->params->Tuple.variables[i]->type;
+	}
+	Type *inv_param_tuple = alloc_type_tuple_from_field_types(inv_params.data, inv_params.count, false, true);
+	Type *inv_result_tuple = nullptr;
+	isize inv_result_count = 0;
+	if (user->result_count > 0) {
+		Type *rt = user->results->Tuple.variables[0]->type;
+		inv_result_tuple = alloc_type_tuple_from_field_types(&rt, 1, false, true);
+		inv_result_count = 1;
+	}
+	Type *inv_type = alloc_type_proc(nullptr, inv_param_tuple, inv_params.count, inv_result_tuple, inv_result_count, false, ProcCC_CDecl);
+	cgProcedure *inv = cg_procedure_create_dummy(p->module, cg_generated_name(p->module, p, "objc_block_invoker"), inv_type, TB_LINKAGE_PRIVATE);
+	cg_procedure_begin(inv);
+	{
+		cgValue block = cg_objc_loaded_param(inv, 0);
+		auto call_args = array_make<cgValue>(temporary_allocator(), 0, user->param_count);
+		for (isize i = 0; i < forward_count; i++) {
+			array_add(&call_args, cg_objc_loaded_param(inv, i + 1));
+		}
+		for (isize i = 0; i < capture_count; i++) {
+			TB_Node *field = tb_inst_member_access(inv->func, block.node, L.capture[i]);
+			array_add(&call_args, cg_emit_load(inv, cg_value(field, alloc_type_pointer(cap_types[i]))));
+		}
+		if (user->calling_convention == ProcCC_Odin) {
+			TB_Node *ctx_field = tb_inst_member_access(inv->func, block.node, L.context);
+			cgAddr ctx = {};
+			ctx.addr = cg_value(ctx_field, t_context_ptr);
+			cg_push_context_onto_stack(inv, ctx);
+		}
+		cgValue target = cg_value(tb_inst_get_symbol_address(inv->func, user_sym), user_type);
+		cgValue result = cg_emit_call(inv, target, slice_from_array(call_args));
+		if (user->result_count == 0) {
+			tb_inst_ret(inv->func, 0, nullptr);
+		} else {
+			cg_build_return_stmt_internal_single(inv, result);
+		}
+	}
+	cg_procedure_end(inv);
+
+	cgProcedure *copy_helper = nullptr;
+	cgProcedure *dispose_helper = nullptr;
+	if (has_objc) {
+		cg_objc_block_helpers(p, L, cap_types, slice_from_array(objc_caps), &copy_helper, &dispose_helper);
+	}
+
+	const i32 BLOCK_HAS_COPY_DISPOSE = 1 << 25;
+	const i32 BLOCK_IS_GLOBAL        = 1 << 28;
+	i32 raw_flags = is_global ? BLOCK_IS_GLOBAL : 0;
+	if (has_objc) raw_flags |= BLOCK_HAS_COPY_DISPOSE;
+
+	cgModule *m = p->module;
+	String desc_name = cg_generated_name(m, p, "objc_block_desc");
+	TB_Global *desc = tb_global_create(m->mod, desc_name.len, cast(char const *)desc_name.text, nullptr, TB_LINKAGE_PRIVATE);
+	i64 desc_size = has_objc ? build_context.ptr_size * 4 : build_context.ptr_size * 2;
+	tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), desc, desc_size, build_context.ptr_size, 8);
+	u64 lit_size = cast(u64)L.total;
+	cg_global_poke(m->mod, desc, build_context.ptr_size, &lit_size, build_context.ptr_size);
+	if (has_objc) {
+		tb_global_add_symbol_reloc(m->mod, desc, cast(size_t)(build_context.ptr_size * 2), copy_helper->symbol);
+		tb_global_add_symbol_reloc(m->mod, desc, cast(size_t)(build_context.ptr_size * 3), dispose_helper->symbol);
+	}
+
+	cgValue isa = cg_runtime_global(p, is_global ? "_NSConcreteGlobalBlock" : "_NSConcreteStackBlock");
+	GB_ASSERT(isa.kind == cgValue_Symbol);
+
+	Type *result_type = type_of_expr(expr);
+	if (is_global) {
+		String lit_name = cg_generated_name(m, p, "objc_block_lit");
+		TB_Global *lit = tb_global_create(m->mod, lit_name.len, cast(char const *)lit_name.text, nullptr, TB_LINKAGE_PRIVATE);
+		tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), lit, L.total, build_context.max_align, 8);
+		tb_global_add_symbol_reloc(m->mod, lit, cast(size_t)L.isa, isa.symbol);
+		u32 flags = cast(u32)raw_flags;
+		cg_global_poke(m->mod, lit, L.flags, &flags, 4);
+		tb_global_add_symbol_reloc(m->mod, lit, cast(size_t)L.invoke, inv->symbol);
+		tb_global_add_symbol_reloc(m->mod, lit, cast(size_t)L.descriptor, cast(TB_Symbol *)desc);
+		return cg_value(tb_inst_get_symbol_address(p->func, cast(TB_Symbol *)lit), result_type);
+	}
+
+	TB_Node *lit = tb_inst_local(p->func, cast(TB_CharUnits)L.total, cast(TB_CharUnits)build_context.max_align);
+	tb_inst_memzero(p->func, lit, tb_inst_uint(p->func, TB_TYPE_INT, cast(u64)L.total), cast(TB_CharUnits)build_context.max_align);
+
+	TB_Node *f_isa = tb_inst_member_access(p->func, lit, L.isa);
+	tb_inst_store(p->func, TB_TYPE_PTR, f_isa, tb_inst_get_symbol_address(p->func, isa.symbol), cast(TB_CharUnits)build_context.ptr_size, false);
+	TB_Node *f_flags = tb_inst_member_access(p->func, lit, L.flags);
+	tb_inst_store(p->func, TB_TYPE_I32, f_flags, tb_inst_uint(p->func, TB_TYPE_I32, cast(u64)raw_flags), 4, false);
+	TB_Node *f_invoke = tb_inst_member_access(p->func, lit, L.invoke);
+	tb_inst_store(p->func, TB_TYPE_PTR, f_invoke, tb_inst_get_symbol_address(p->func, inv->symbol), cast(TB_CharUnits)build_context.ptr_size, false);
+	TB_Node *f_desc = tb_inst_member_access(p->func, lit, L.descriptor);
+	tb_inst_store(p->func, TB_TYPE_PTR, f_desc, tb_inst_get_symbol_address(p->func, cast(TB_Symbol *)desc), cast(TB_CharUnits)build_context.ptr_size, false);
+
+	if (L.context >= 0) {
+		// cg_addr_load of a context bumps the copy-on-write use count and,
+		// for the aggregate, hands back the address of the context bytes.
+		cgValue ctx = cg_addr_load(p, cg_find_or_generate_context_ptr(p));
+		TB_Node *src = ctx.node;
+		if (ctx.kind == cgValue_Symbol) {
+			src = tb_inst_get_symbol_address(p->func, ctx.symbol);
+		}
+		TB_Node *dst = tb_inst_member_access(p->func, lit, L.context);
+		i64 sz = type_size_of(t_context);
+		if (sz > 0) {
+			tb_inst_memcpy(p->func, dst, src, tb_inst_uint(p->func, TB_TYPE_INT, cast(u64)sz), cast(TB_CharUnits)type_align_of(t_context));
+		}
+	}
+	for (isize i = 0; i < capture_count; i++) {
+		TB_Node *field = tb_inst_member_access(p->func, lit, L.capture[i]);
+		cg_emit_store(p, cg_value(field, alloc_type_pointer(cap_types[i])), cap_values[i]);
+	}
+	return cg_value(lit, result_type);
+}
+
+gb_internal cgValue cg_objc_auto_send(cgProcedure *p, Ast *expr, Slice<cgValue> const &arg_values) {
+	// lb_handle_objc_auto_send. Instance sends whose receiver was wrapped
+	// in objc_super go through objc_msgSendSuper2; the class stored in the
+	// super struct is the receiver's class, and Super2 starts at its parent.
+	ast_node(ce, CallExpr, expr);
+	ObjcMsgData data = map_must_get(&p->module->info->objc_msgSend_types, expr);
+	GB_ASSERT(data.proc_type != nullptr);
+
+	Entity *method = entity_of_node(ce->proc);
+	GB_ASSERT(method != nullptr && method->kind == Entity_Procedure);
+	GB_ASSERT(method->Procedure.objc_selector_name.len > 0);
+
+	bool class_method = method->Procedure.is_objc_class_method;
+	Type *super_type = nullptr;
+	if (!class_method && ce->args.count > 0) {
+		super_type = unparen_expr(ce->args[0])->tav.objc_super_target;
+	}
+
+	cgValue id = {};
+	isize arg_offset = 0;
+	if (!class_method) {
+		GB_ASSERT(arg_values.count > 0);
+		id = arg_values[0];
+		arg_offset = 1;
+		if (super_type != nullptr) {
+			GB_ASSERT(super_type->kind == Type_Named);
+			cgValue supercls = cg_objc_class(p, super_type->Named.type_name->TypeName.objc_class_name);
+			cgAddr slot = cg_add_local(p, t_objc_super, nullptr, true);
+			cgValue base = cg_addr_get_ptr(p, slot);
+			cg_emit_store(p, cg_emit_struct_ep(p, base, 0), cg_emit_conv(p, id, t_objc_id));
+			cg_emit_store(p, cg_emit_struct_ep(p, base, 1), supercls);
+			id = base;
+		}
+	} else {
+		Entity *objc_class = method->Procedure.objc_class;
+		if (ce->proc->kind == Ast_SelectorExpr) {
+			Entity *lhs = entity_from_expr(ce->proc->SelectorExpr.expr);
+			GB_ASSERT(lhs != nullptr && lhs->kind == Entity_TypeName);
+			if (lhs->TypeName.is_type_alias && lhs->type != nullptr && lhs->type->kind == Type_Named) {
+				lhs = lhs->type->Named.type_name;
+			}
+			objc_class = lhs;
+		}
+		GB_ASSERT(objc_class != nullptr && objc_class->kind == Entity_TypeName);
+		id = cg_objc_class(p, objc_class->TypeName.objc_class_name);
+	}
+
+	cgValue sel = cg_objc_sel(p, method->Procedure.objc_selector_name);
+	auto args = array_make<cgValue>(temporary_allocator(), 0, arg_values.count + 2);
+	array_add(&args, id);
+	array_add(&args, sel);
+	for (isize i = arg_offset; i < arg_values.count; i++) {
+		array_add(&args, arg_values[i]);
+	}
+
+	char const *msg_name = "objc_msgSend";
+	if (super_type != nullptr) {
+		msg_name = data.kind == ObjcMsg_stret ? "objc_msgSendSuper2_stret" : "objc_msgSendSuper2";
+	} else {
+		switch (data.kind) {
+		case ObjcMsg_normal: msg_name = "objc_msgSend"; break;
+		case ObjcMsg_fpret:  msg_name = "objc_msgSend_fpret"; break;
+		case ObjcMsg_fp2ret: msg_name = "objc_msgSend_fp2ret"; break;
+		case ObjcMsg_stret:  msg_name = "objc_msgSend_stret"; break;
+		}
+	}
+	cgValue the_proc = cg_runtime_proc(p, msg_name);
+	the_proc.type = data.proc_type;
+	return cg_emit_call(p, the_proc, slice_from_array(args));
+}
+
+static cgValue cg_objc_ivar_get(cgProcedure *p, Ast *expr) {
+	// The single Odin ivar is registered as "__$ivar". The offset is read
+	// from the runtime at the use, which is what LLVM's startup stores into
+	// the __$objc_ivar global before the add.
+	ast_node(ce, CallExpr, expr);
+	cgValue self = cg_build_expr(p, ce->args[0]);
+	Type *self_type = type_deref(self.type);
+	GB_ASSERT(self_type->kind == Type_Named);
+	String class_name = self_type->Named.type_name->TypeName.objc_class_name;
+
+	auto lookup = slice_make<cgValue>(temporary_allocator(), 2);
+	lookup[0] = cg_objc_class(p, class_name);
+	lookup[1] = cg_const_value(p, t_cstring, exact_value_string(str_lit("__$ivar")));
+	cgValue ivar = cg_emit_runtime_call(p, "class_getInstanceVariable", lookup);
+
+	auto off_args = slice_make<cgValue>(temporary_allocator(), 1);
+	off_args[0] = ivar;
+	cgValue off = cg_emit_runtime_call(p, "ivar_getOffset", off_args);
+
+	cgValue sum = cg_emit_arith(p, Token_Add, cg_emit_conv(p, self, t_uintptr), cg_emit_conv(p, off, t_uintptr), t_uintptr);
+	Type *ivar_type = self_type->Named.type_name->TypeName.objc_ivar;
+	return cg_emit_conv(p, sum, alloc_type_pointer(ivar_type));
+}
+
 gb_internal cgValue cg_build_builtin(cgProcedure *p, BuiltinProcId id, Ast *expr) {
 	ast_node(ce, CallExpr, expr);
 
@@ -1357,6 +1787,42 @@ gb_internal cgValue cg_build_builtin(cgProcedure *p, BuiltinProcId id, Ast *expr
 		{
 			cgValue x = cg_build_expr(p, ce->args[0]);
 			return cg_builtin_abs(p, x);
+		}
+
+	case BuiltinProc_fused_mul_add:
+		{
+			// simd.fma is intrinsics.fused_mul_add. #simd[N] is scalarized
+			// the same way as simd_mul; each lane is one TB_FMA, which a64
+			// emits as fmadd (one rounding). A separate fmul and fadd would
+			// round twice and disagree with llvm.fma.
+			Type *type = type_of_expr(expr);
+			cgValue x = cg_build_expr(p, ce->args[0]);
+			cgValue y = cg_build_expr(p, ce->args[1]);
+			cgValue z = cg_build_expr(p, ce->args[2]);
+			if (is_type_simd_vector(type)) {
+				Type *et = nullptr;
+				i64 count = 0;
+				cgValue xb = cg_simd_base_ptr(p, x, &et, &count);
+				cgValue yb = cg_simd_base_ptr(p, y, nullptr, nullptr);
+				cgValue zb = cg_simd_base_ptr(p, z, nullptr, nullptr);
+
+				cgAddr res = cg_add_local(p, type, nullptr, true);
+				cgValue rb = cg_value(cg_addr_get_ptr(p, res).node, alloc_type_pointer(et));
+				for (i64 i = 0; i < count; i++) {
+					TB_Node *idx = tb_inst_uint(p->func, TB_TYPE_INT, cast(u64)i);
+					TB_Node *a = cg_simd_load_lane(p, xb, et, idx);
+					TB_Node *b = cg_simd_load_lane(p, yb, et, idx);
+					TB_Node *c = cg_simd_load_lane(p, zb, et, idx);
+					TB_Node *r = tb_inst_fma(p->func, a, b, c);
+					cgValue ep = cg_emit_ptr_offset(p, rb, cg_const_int(p, t_int, i));
+					cg_emit_store(p, ep, cg_value(r, et));
+				}
+				return cg_addr_load(p, res);
+			}
+			x = cg_emit_conv(p, x, type);
+			y = cg_emit_conv(p, y, type);
+			z = cg_emit_conv(p, z, type);
+			return cg_value(tb_inst_fma(p->func, x.node, y.node, z.node), type);
 		}
 
 	case BuiltinProc_sqrt:
@@ -2023,6 +2489,93 @@ gb_internal cgValue cg_build_builtin(cgProcedure *p, BuiltinProcId id, Ast *expr
 			// panicking — callers use it for unit conversion only.
 			return cg_const_int(p, type_of_expr(expr), 0);
 		}
+
+	case BuiltinProc_objc_find_selector:
+	case BuiltinProc_objc_register_selector:
+		{
+			String name = ce->args[0]->tav.value.value_string;
+			return cg_objc_sel(p, name);
+		}
+
+	case BuiltinProc_objc_find_class:
+	case BuiltinProc_objc_register_class:
+		{
+			String name = ce->args[0]->tav.value.value_string;
+			return cg_objc_class(p, name);
+		}
+
+	case BuiltinProc_objc_send:
+		{
+			// Same shape as lb_handle_objc_send. The selector is registered
+			// at the call instead of via a startup global; sel_registerName
+			// interns, so repeated calls return the same SEL. On arm64 the
+			// checker picks ObjcMsg_normal, so this is objc_msgSend. The
+			// proc type stored by the checker carries the real parameter
+			// types; the runtime declaration is an untyped c_vararg.
+			ObjcMsgData data = map_must_get(&p->module->info->objc_msgSend_types, expr);
+			GB_ASSERT(data.proc_type != nullptr);
+			GB_ASSERT(ce->args.count >= 3);
+
+			TypeAndValue self_tv = type_and_value_of_expr(ce->args[1]);
+			cgValue id = {};
+			if (self_tv.mode == Addressing_Type) {
+				Type *cls = self_tv.type;
+				GB_ASSERT(cls->kind == Type_Named);
+				id = cg_objc_class(p, cls->Named.type_name->TypeName.objc_class_name);
+				id = cg_emit_conv(p, id, t_objc_id);
+			} else {
+				id = cg_emit_conv(p, cg_build_expr(p, ce->args[1]), t_objc_id);
+			}
+
+			Type *super_type = ce->args[0]->tav.objc_super_target;
+			if (super_type != nullptr) {
+				GB_ASSERT(super_type->kind == Type_Named);
+				cgValue supercls = cg_objc_class(p, super_type->Named.type_name->TypeName.objc_class_name);
+				cgAddr slot = cg_add_local(p, t_objc_super, nullptr, true);
+				cgValue base = cg_addr_get_ptr(p, slot);
+				cg_emit_store(p, cg_emit_struct_ep(p, base, 0), id);
+				cg_emit_store(p, cg_emit_struct_ep(p, base, 1), supercls);
+				id = base;
+			}
+
+			cgValue sel = cg_objc_sel(p, ce->args[2]->tav.value.value_string);
+
+			auto args = array_make<cgValue>(temporary_allocator(), 0, ce->args.count - 1);
+			array_add(&args, id);
+			array_add(&args, sel);
+			for (isize i = 3; i < ce->args.count; i++) {
+				array_add(&args, cg_build_expr(p, ce->args[i]));
+			}
+
+			char const *msg_name = "objc_msgSend";
+			if (super_type != nullptr) {
+				msg_name = data.kind == ObjcMsg_stret ? "objc_msgSendSuper2_stret" : "objc_msgSendSuper2";
+			} else {
+				switch (data.kind) {
+				case ObjcMsg_normal: msg_name = "objc_msgSend"; break;
+				case ObjcMsg_fpret:  msg_name = "objc_msgSend_fpret"; break;
+				case ObjcMsg_fp2ret: msg_name = "objc_msgSend_fp2ret"; break;
+				case ObjcMsg_stret:  msg_name = "objc_msgSend_stret"; break;
+				}
+			}
+
+			cgValue the_proc = cg_runtime_proc(p, msg_name);
+			the_proc.type = data.proc_type;
+			return cg_emit_call(p, the_proc, slice_from_array(args));
+		}
+
+	case BuiltinProc_objc_super: {
+		// The value is the receiver unchanged. Selector calls see
+		// tav.objc_super_target and go through objc_msgSendSuper2.
+		GB_ASSERT(ce->args.count == 1);
+		return cg_build_expr(p, ce->args[0]);
+	}
+
+	case BuiltinProc_objc_ivar_get:
+		return cg_objc_ivar_get(p, expr);
+
+	case BuiltinProc_objc_block:
+		return cg_objc_block(p, expr);
 
 	}
 

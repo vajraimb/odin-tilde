@@ -296,6 +296,9 @@ gb_internal TB_Node *tb_inst_fadd(TB_Function *f, TB_Node *a, TB_Node *b) { retu
 gb_internal TB_Node *tb_inst_fsub(TB_Function *f, TB_Node *a, TB_Node *b) { return tb_builder_binop_float(cg_tb_g(f), TB_FSUB, a, b); }
 gb_internal TB_Node *tb_inst_fmul(TB_Function *f, TB_Node *a, TB_Node *b) { return tb_builder_binop_float(cg_tb_g(f), TB_FMUL, a, b); }
 gb_internal TB_Node *tb_inst_fdiv(TB_Function *f, TB_Node *a, TB_Node *b) { return tb_builder_binop_float(cg_tb_g(f), TB_FDIV, a, b); }
+gb_internal TB_Node *tb_inst_fmin(TB_Function *f, TB_Node *a, TB_Node *b) { return tb_builder_binop_float(cg_tb_g(f), TB_FMIN, a, b); }
+gb_internal TB_Node *tb_inst_fmax(TB_Function *f, TB_Node *a, TB_Node *b) { return tb_builder_binop_float(cg_tb_g(f), TB_FMAX, a, b); }
+gb_internal TB_Node *tb_inst_fma(TB_Function *f, TB_Node *a, TB_Node *b, TB_Node *c) { return tb_builder_fma(cg_tb_g(f), a, b, c); }
 
 // ------------------------------------------------------------------
 // comparisons (gt/ge are operand-swapped lt/le in new TB)
@@ -316,6 +319,7 @@ gb_internal TB_Node *tb_inst_cmp_fge(TB_Function *f, TB_Node *a, TB_Node *b)    
 // ------------------------------------------------------------------
 gb_internal TB_Node *tb_inst_bswap(TB_Function *f, TB_Node *n)    { return tb_builder_unary(cg_tb_g(f), TB_BSWAP, n); }
 gb_internal TB_Node *tb_inst_fsqrt(TB_Function *f, TB_Node *n)    { return tb_builder_unary(cg_tb_g(f), TB_FSQRT, n); }
+gb_internal TB_Node *tb_inst_fabs(TB_Function *f, TB_Node *n)    { return tb_builder_unary(cg_tb_g(f), TB_FABS, n); }
 
 // NOTE(odin-tilde): TB_CLZ/TB_CTZ/TB_POPCNT have no x64 isel support in the
 // current Cuik/TB tree, so expand them into SWAR bit-twiddling sequences in

@@ -645,6 +645,14 @@ gb_internal cgValue cg_emit_array_ep(cgProcedure *p, cgValue s, cgValue index) {
 	GB_ASSERT_MSG(is_type_array(st) || is_type_enumerated_array(st) || is_type_matrix(st) || is_type_simd_vector(st), "%s", type_to_string(st));
 	GB_ASSERT_MSG(is_type_integer(core_type(index.type)), "%s", type_to_string(index.type));
 
+	// tb_builder_ptr_array folds a constant index as `index * stride` and
+	// then materializes that byte offset in the index's own datatype.
+	// An enum u8 index into [Component][64]i16 has stride 128, so
+	// 1*128 and 2*128 do not fit in 8 bits: Cb lands 128 bytes before
+	// the block and Cr lands on top of Y. Widen first, same as
+	// cg_emit_ptr_offset.
+	index = cg_emit_conv(p, index, t_int);
+	GB_ASSERT(index.kind == cgValue_Value);
 
 	Type *elem = base_array_type(st);
 	i64 stride = type_size_of(elem);
@@ -2827,6 +2835,44 @@ gb_internal void cg_build_switch_stmt(cgProcedure *p, Ast *node) {
 					auto tv = type_and_value_of_expr(expr);
 					GB_ASSERT(tv.mode == Addressing_Constant);
 					key = exact_value_to_i64(tv.value);
+					// PATCH(odin-tilde): endian integers are kept in memory
+					// byte order in registers. Loads do not swap, and
+					// arithmetic swaps to the platform order only around the
+					// operation. exact_value_to_i64 is the logical value.
+					// LLVM runs each case constant through a conversion to
+					// the tag type, which puts it in that same memory order.
+					// Without this, a switch on u32be (PNG chunk types)
+					// compares the logical fourcc against the raw bytes and
+					// every case misses.
+					if (is_type_different_to_arch_endianness(tag.type)) {
+						i64 sz = type_size_of(tag.type);
+						u64 u = cast(u64)key;
+						if (sz > 0 && sz < 8) {
+							u &= (1ull << (sz * 8)) - 1;
+						}
+						switch (sz) {
+						case 2:
+							u = ((u & 0xff) << 8) | ((u >> 8) & 0xff);
+							break;
+						case 4:
+							u = ((u & 0x000000ffull) << 24) |
+							    ((u & 0x0000ff00ull) <<  8) |
+							    ((u & 0x00ff0000ull) >>  8) |
+							    ((u & 0xff000000ull) >> 24);
+							break;
+						case 8:
+							u = ((u & 0x00000000000000ffull) << 56) |
+							    ((u & 0x000000000000ff00ull) << 40) |
+							    ((u & 0x0000000000ff0000ull) << 24) |
+							    ((u & 0x00000000ff000000ull) <<  8) |
+							    ((u & 0x000000ff00000000ull) >>  8) |
+							    ((u & 0x0000ff0000000000ull) >> 24) |
+							    ((u & 0x00ff000000000000ull) >> 40) |
+							    ((u & 0xff00000000000000ull) >> 56);
+							break;
+						}
+						key = cast(i64)u;
+					}
 				}
 				keys[key_index++] = {key, region};
 			}

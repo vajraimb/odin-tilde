@@ -186,5 +186,9 @@ typedef enum TB_NodeTypeEnum {
     TB_x86_movzx16         = 151,
     TB_x86_movsx32         = 152,
     TB_x86_vxor            = 153,
+    // Must match Cuik/include/tb_gen_public.h. 167 sits after the a64
+    // machine ops; this copy does not list those, so the value is explicit.
+    TB_FMA                 = 167,
+    TB_FABS                = 168,
     TB_NODE_TYPE_MAX,
 } TB_NodeTypeEnum;

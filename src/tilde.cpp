@@ -408,6 +408,25 @@ gb_internal bool cg_global_variables_create(cgModule *m, Array<cgGlobalVariable>
 		// lb_set_linkage_from_entity_flags(m, g.value, e->flags);
 
 		TB_DebugType *debug_type = cg_debug_type(m, e->type);
+
+		// PATCH(odin-tilde): foreign block variables (e.g. libc's
+		// __stdoutp/__stderrp on Darwin) are *imports*, not definitions.
+		// Emitting them as tb_global_create + set_storage defined a
+		// private zero-initialized copy in this object (nm showed 'D'
+		// instead of 'U'), so every read returned 0 — the test runner's
+		// crash signal handler then passed a nil FILE* to fwrite and
+		// turned clean crashes into flockfile spins. Create a real
+		// external symbol with no storage instead; the a64/x64 SYMBOL
+		// lowering resolves externals through the GOT at link time.
+		if (is_foreign) {
+			TB_Symbol *ext = tb_extern_create(m->mod, name.len, cast(char const *)name.text, TB_EXTERNAL_SO_EXPORT);
+			cgValue g = cg_value(ext, alloc_type_pointer(e->type));
+			cg_add_symbol(m, e, ext);
+			cg_add_entity(m, e, g);
+			cg_add_member(m, name, g);
+			continue;
+		}
+
 		TB_Global *global = tb_global_create(m->mod, name.len, cast(char const *)name.text, debug_type, linkage);
 		cgValue g = cg_value(global, alloc_type_pointer(e->type));
 
@@ -448,7 +467,7 @@ gb_internal bool cg_global_variables_create(cgModule *m, Array<cgGlobalVariable>
 
 			if (tav.mode == Addressing_Constant &&
 			    tav.value.kind != ExactValue_Invalid) {
-				cg_global_const_add_region(m, tav.value, e->type, global, 0);
+				cg_global_const_add_region_dst(m, tav.value, e->type, decl->init_expr, global, 0);
 				var.is_initialized = true;
 			}
 			if (!var.is_initialized && is_type_untyped_nil(tav.type)) {

@@ -5735,6 +5735,15 @@ gb_internal cgAddr cg_build_addr_internal(cgProcedure *p, Ast *expr) {
 		}
 	case_end;
 
+	case_ast_node(se, SelectorCallExpr, expr);
+		// `obj->method()[:n]` takes the address of the call result.
+		// The call is a value; spill it to a local, same as the LLVM backend.
+		{
+			cgValue e = cg_build_expr(p, expr);
+			return cg_addr(cg_address_from_load_or_generate_local(p, e));
+		}
+	case_end;
+
 	}
 
 	TokenPos token_pos = ast_token(expr).pos;

@@ -185,6 +185,21 @@ gb_internal TB_Global *cg_global_const_string(cgModule *m, String const &str, Ty
 	bool is_u8_slice = bt_str->kind == Type_Slice && is_type_u8(core_type(bt_str->Slice.elem));
 	GB_ASSERT(is_type_string(type) || is_type_cstring(type) || is_type_string16(type) || is_type_cstring16(type) || is_u8_slice);
 
+	// LLVM uses a null data pointer for an empty string/string16/slice.
+	// A rodata pointer makes delete("") a bad free.
+	if (str.len == 0 && !is_type_cstring(type) && !is_type_cstring16(type)) {
+		if (global == nullptr) {
+			String cstr_name = cg_generated_name(m, nullptr, "cstr");
+			global = tb_global_create(m->mod, cstr_name.len, cast(char const *)cstr_name.text, cg_debug_type(m, type), TB_LINKAGE_PRIVATE);
+			tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), global, type_size_of(type), type_align_of(type), 2);
+		}
+		void *ptr_slot = tb_global_add_region(m->mod, global, offset+0, build_context.ptr_size);
+		cg_write_uint_at_ptr(ptr_slot, 0, t_uintptr);
+		void *len_ptr = tb_global_add_region(m->mod, global, offset+build_context.int_size, build_context.int_size);
+		cg_write_int_at_ptr(len_ptr, 0, t_int);
+		return global;
+	}
+
 	if (is_type_string16(type) || is_type_cstring16(type)) {
 		// NOTE(odin-tilde): mirrors the cg_const_value string16 path — backing
 		// bytes are UTF-16, then a reloc (cstring16) or reloc+len (string16).
@@ -416,11 +431,19 @@ gb_internal isize cg_global_const_calculate_region_count(ExactValue const &value
 	case ExactValue_Invalid:
 		return 0;
 	case ExactValue_Bool:
-	case ExactValue_Integer:
 	case ExactValue_Float:
 	case ExactValue_Typeid:
 	case ExactValue_Complex:
 	case ExactValue_Quaternion:
+		return 1;
+	case ExactValue_Integer:
+		// An enum constant stored into a union is still an integer value.
+		// The payload and the tag are two regions (see
+		// cg_global_const_add_region_dst). A shared-nil zero writes neither,
+		// so 2 is an upper bound.
+		if (is_type_union(type)) {
+			return 2;
+		}
 		return 1;
 	case ExactValue_Pointer:
 		return 2;
@@ -598,6 +621,54 @@ gb_internal void cg_global_const_write_union_tag(cgModule *m, Type *ut, Type *vt
 	case 8: *(u64 *)dst = cast(u64)tag_index; break;
 	default: GB_PANIC("union tag size"); break;
 	}
+}
+
+// The checker's cast of an enum value to a union keeps the ExactValue as
+// that integer and retypes the expression as the union, so the variant is
+// no longer tav.type. Recover it from the selector/ident entity, which
+// still has the enum type. Tag 0 is nil for every union that is not
+// UnionType_no_nil, so a missing tag makes the constant compare unequal
+// to a runtime value of the same variant.
+gb_internal Type *cg_const_union_variant_type(Ast *expr, Type *ut) {
+	if (expr == nullptr) {
+		return nullptr;
+	}
+	expr = unparen_expr(expr);
+	Type *direct = type_of_expr(expr);
+	if (direct != nullptr && union_is_variant_of(ut, direct)) {
+		return direct;
+	}
+
+	Entity *e = nullptr;
+	switch (expr->kind) {
+	case Ast_ImplicitSelectorExpr:
+		e = entity_of_node(expr->ImplicitSelectorExpr.selector);
+		break;
+	case Ast_Ident:
+	case Ast_SelectorExpr:
+		e = entity_of_node(expr);
+		break;
+	case Ast_CallExpr: {
+		ast_node(ce, CallExpr, expr);
+		if (ce->args.count == 1) {
+			Type *at = type_of_expr(ce->args[0]);
+			if (at != nullptr && union_is_variant_of(ut, at)) {
+				return at;
+			}
+			Ast *arg = unparen_expr(ce->args[0]);
+			if (arg->kind == Ast_ImplicitSelectorExpr) {
+				e = entity_of_node(arg->ImplicitSelectorExpr.selector);
+			} else {
+				e = entity_of_node(arg);
+			}
+		}
+		break;
+	}
+	}
+	if (e != nullptr && e->type != nullptr && union_is_variant_of(ut, e->type)) {
+		return e->type;
+	}
+	return nullptr;
 }
 
 gb_internal bool cg_global_const_add_region(cgModule *m, ExactValue const &value, Type *type, TB_Global *global, i64 offset) {
@@ -861,6 +932,28 @@ gb_internal bool cg_global_const_add_region(cgModule *m, ExactValue const &value
 }
 
 
+// PATCH(odin-tilde): an integer constant assigned to a union (the enum
+// value `.Invalid_Signature` stored in image.Error) must be written as the
+// variant payload plus the variant tag. Writing the integer across the
+// whole union leaves the tag at 0, which #shared_nil treats as nil, so
+// `expected_error == err` fails even when both print as the same variant.
+gb_internal bool cg_global_const_add_region_dst(cgModule *m, ExactValue const &value, Type *dst, Ast *expr, TB_Global *global, i64 offset) {
+	Type *bt = base_type(dst);
+	if (bt != nullptr && bt->kind == Type_Union && value.kind == ExactValue_Integer) {
+		Type *vt = cg_const_union_variant_type(expr, bt);
+		if (vt != nullptr) {
+			i64 payload = exact_value_to_i64(value);
+			if (bt->Union.kind == UnionType_shared_nil && payload == 0) {
+				return true;
+			}
+			bool ok = cg_global_const_add_region(m, value, vt, global, offset);
+			cg_global_const_write_union_tag(m, bt, vt, global, offset);
+			return ok;
+		}
+	}
+	return cg_global_const_add_region(m, value, dst, global, offset);
+}
+
 gb_internal TB_Global *cg_global_const_comp_literal(cgModule *m, Type *original_type, ExactValue const &value, TB_Global *global, i64 base_offset) {
 	GB_ASSERT(value.kind == ExactValue_Compound);
 	Ast *value_compound = value.value_compound;
@@ -942,7 +1035,7 @@ gb_internal TB_Global *cg_global_const_comp_literal(cgModule *m, Type *original_
 				}
 
 				i64 offset = type_offset_of_from_selection(bt, sel);
-				cg_global_const_add_region(m, value, sel.entity->type, global, base_offset+offset);
+				cg_global_const_add_region_dst(m, value, sel.entity->type, fv->value, global, base_offset+offset);
 			}
 		} else {
 			for_array(i, cl->elems) {
@@ -960,7 +1053,7 @@ gb_internal TB_Global *cg_global_const_comp_literal(cgModule *m, Type *original_
 				if (tav.mode != Addressing_Invalid) {
 					value = tav.value;
 				}
-				cg_global_const_add_region(m, value, f->type, global, base_offset+offset);
+				cg_global_const_add_region_dst(m, value, f->type, elem, global, base_offset+offset);
 			}
 		}
 		return global;
@@ -992,14 +1085,14 @@ gb_internal TB_Global *cg_global_const_comp_literal(cgModule *m, Type *original_
 
 					for (i64 i = lo; i < hi; i++) {
 						i64 offset = i * elem_size;
-						cg_global_const_add_region(m, value, et, global, base_offset+offset);
+						cg_global_const_add_region_dst(m, value, et, fv->value, global, base_offset+offset);
 					}
 				} else {
 					TypeAndValue index_tav = fv->field->tav;
 					GB_ASSERT(index_tav.mode == Addressing_Constant);
 					i64 i = exact_value_to_i64(index_tav.value);
 					i64 offset = i * elem_size;
-					cg_global_const_add_region(m, value, et, global, base_offset+offset);
+					cg_global_const_add_region_dst(m, value, et, fv->value, global, base_offset+offset);
 				}
 			}
 		} else {
@@ -1008,7 +1101,7 @@ gb_internal TB_Global *cg_global_const_comp_literal(cgModule *m, Type *original_
 			i64 offset = 0;
 			for (Ast *elem : cl->elems) {
 				ExactValue const &value = elem->tav.value;
-				cg_global_const_add_region(m, value, et, global, base_offset+offset);
+				cg_global_const_add_region_dst(m, value, et, elem, global, base_offset+offset);
 				offset += elem_size;
 			}
 		}
@@ -1321,6 +1414,19 @@ gb_internal cgValue cg_const_value(cgProcedure *p, Type *type, ExactValue const 
 			cgModule *m = p->module;
 
 			String str = value.value_string;
+
+			// Same null data pointer as LLVM for empty string constants.
+			if (str.len == 0 && !is_type_cstring(type) && !is_type_cstring16(type)) {
+				String str_name = cg_generated_name(m, p, "str");
+				TB_Global *str_global = tb_global_create(m->mod, str_name.len, cast(char const *)str_name.text, cg_debug_type(m, type), TB_LINKAGE_PRIVATE);
+				tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), str_global, type_size_of(type), type_align_of(type), 2);
+				void *ptr_slot = tb_global_add_region(m->mod, str_global, 0, build_context.ptr_size);
+				cg_write_uint_at_ptr(ptr_slot, 0, t_uintptr);
+				void *len_ptr = tb_global_add_region(m->mod, str_global, build_context.int_size, build_context.int_size);
+				cg_write_int_at_ptr(len_ptr, 0, t_int);
+				TB_Node *s = tb_inst_get_symbol_address(p->func, cast(TB_Symbol *)str_global);
+				return cg_lvalue_addr(s, type);
+			}
 
 			// NOTE(odin-tilde): string16/cstring16 constants need UTF-16
 			// element data (mirrors lb_const_value); the u8 path below is

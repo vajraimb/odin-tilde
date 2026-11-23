@@ -76,7 +76,13 @@ gb_internal TB_FunctionPrototype *cg_procedure_type_as_prototype(cgModule *m, Ty
 gb_internal cgProcedure *cg_procedure_create(cgModule *m, Entity *entity, bool ignore_body) {
 	GB_ASSERT(entity != nullptr);
 	GB_ASSERT(entity->kind == Entity_Procedure);
-	if (!entity->Procedure.is_foreign) {
+	// A bodyless objc import is a message send, not a function we compile.
+	bool objc_import = false;
+	if (entity->Procedure.is_objc_impl_or_import && entity->decl_info != nullptr && entity->decl_info->proc_lit != nullptr) {
+		ast_node(pl, ProcLit, entity->decl_info->proc_lit);
+		objc_import = pl->body == nullptr;
+	}
+	if (!entity->Procedure.is_foreign && !objc_import) {
 		if ((entity->flags & EntityFlag_ProcBodyChecked) == 0) {
 			GB_PANIC("%.*s :: %s (was parapoly: %d %d)", LIT(entity->token.string), type_to_string(entity->type), is_type_polymorphic(entity->type, true), is_type_polymorphic(entity->type, false));
 		}
@@ -173,6 +179,12 @@ gb_internal cgProcedure *cg_procedure_create(cgModule *m, Entity *entity, bool i
 	cg_add_member(m, p->name, p->value);
 	cg_add_procedure_value(m, p);
 
+	// Calls of this procedure are objc_msgSend. Give the symbol a body so
+	// the function is not an empty TB graph if something takes its address.
+	if (objc_import && p->func != nullptr && p->body == nullptr) {
+		cg_procedure_begin(p);
+		cg_procedure_end(p);
+	}
 
 	return p;
 }
@@ -356,6 +368,238 @@ gb_internal void cg_push_context_onto_stack_from_implicit_parameter(cgProcedure 
 	cd->uses = +1; // make sure it has been used already
 }
 
+// A by-value aggregate arrives as a pointer to the caller's memory. Sharing
+// that pointer is only valid when this body never writes the parameter and
+// never lets a pointer into it escape. Unknown syntax keeps the copy.
+static bool cg_indirect_param_written(Ast *e, Entity *param);
+
+static bool cg_expr_rooted_at(Ast *e, Entity *param) {
+	if (e == nullptr) return false;
+	switch (e->kind) {
+	case Ast_Ident:
+		return e->Ident.entity == param;
+	case Ast_ParenExpr:
+		return cg_expr_rooted_at(e->ParenExpr.expr, param);
+	case Ast_SelectorExpr:
+		return cg_expr_rooted_at(e->SelectorExpr.expr, param);
+	case Ast_IndexExpr:
+		return cg_expr_rooted_at(e->IndexExpr.expr, param);
+	case Ast_MatrixIndexExpr:
+		return cg_expr_rooted_at(e->MatrixIndexExpr.expr, param);
+	case Ast_DerefExpr:
+		return cg_expr_rooted_at(e->DerefExpr.expr, param);
+	case Ast_SliceExpr:
+		return cg_expr_rooted_at(e->SliceExpr.expr, param);
+	case Ast_TypeCast:
+		return cg_expr_rooted_at(e->TypeCast.expr, param);
+	case Ast_AutoCast:
+		return cg_expr_rooted_at(e->AutoCast.expr, param);
+	case Ast_TypeAssertion:
+		return cg_expr_rooted_at(e->TypeAssertion.expr, param);
+	case Ast_UnaryExpr:
+		if (e->UnaryExpr.op.kind == Token_And) {
+			return cg_expr_rooted_at(e->UnaryExpr.expr, param);
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+static bool cg_ast_list_written(Slice<Ast *> xs, Entity *param) {
+	for (isize i = 0; i < xs.count; i++) {
+		if (cg_indirect_param_written(xs[i], param)) return true;
+	}
+	return false;
+}
+
+static Type *cg_call_formal_type(AstCallExpr *ce, isize index) {
+	Type *pt = type_of_expr(ce->proc);
+	if (pt == nullptr) return nullptr;
+	pt = base_type(pt);
+	if (pt->kind != Type_Proc || pt->Proc.params == nullptr) return nullptr;
+	auto const &vars = pt->Proc.params->Tuple.variables;
+	if (pt->Proc.variadic && index >= pt->Proc.variadic_index) {
+		if (pt->Proc.c_vararg) return nullptr;
+		i32 vi = pt->Proc.variadic_index;
+		if (vi < 0 || vi >= vars.count) return nullptr;
+		Type *vt = vars[vi]->type;
+		if (is_type_slice(vt)) return vt->Slice.elem;
+		return nullptr;
+	}
+	if (index < 0 || index >= vars.count) return nullptr;
+	return vars[index]->type;
+}
+
+static Ast *cg_call_arg_value(Ast *a) {
+	if (a == nullptr) return nullptr;
+	if (a->kind == Ast_FieldValue) return a->FieldValue.value;
+	if (a->kind == Ast_Ellipsis) return a->Ellipsis.expr;
+	return a;
+}
+
+static bool cg_type_is_plain(Type *t) {
+	return t != nullptr && (is_type_numeric(t) || is_type_boolean(t) || is_type_enum(t) || is_type_bit_set(t));
+}
+
+static bool cg_type_aliases(Type *t) {
+	if (t == nullptr) return true;
+	t = base_type(t);
+	if (t->kind == Type_Generic) return true;
+	return is_type_pointer(t) || is_type_multi_pointer(t) || is_type_soa_pointer(t) ||
+	       is_type_slice(t) || is_type_any(t) || is_type_dynamic_array(t) || is_type_array(t);
+}
+
+// True when an argument passes a pointer into the parameter rather than a copy.
+static bool cg_call_forwards_param(AstCallExpr *ce, Entity *param) {
+	bool shifted = false;
+	for (isize i = 0; i < ce->args.count; i++) {
+		Ast *raw = ce->args[i];
+		if (raw != nullptr && (raw->kind == Ast_FieldValue || raw->kind == Ast_Ellipsis)) {
+			shifted = true;
+		}
+	}
+	for (isize i = 0; i < ce->args.count; i++) {
+		Ast *a = cg_call_arg_value(ce->args[i]);
+		if (!cg_expr_rooted_at(a, param)) continue;
+		if (cg_type_is_plain(type_of_expr(a))) continue;
+		if (shifted) return true;
+		Type *formal = cg_call_formal_type(ce, i);
+		if (cg_type_aliases(formal)) return true;
+		if (cg_type_aliases(type_of_expr(a))) return true;
+	}
+	return false;
+}
+
+static bool cg_indirect_param_written(Ast *e, Entity *param) {
+	if (e == nullptr || param == nullptr) return false;
+	switch (e->kind) {
+	case Ast_Ident:
+	case Ast_Implicit:
+	case Ast_Uninit:
+	case Ast_BasicLit:
+	case Ast_BasicDirective:
+	case Ast_ImplicitSelectorExpr:
+	case Ast_EmptyStmt:
+	case Ast_BranchStmt:
+	case Ast_Label:
+	case Ast_BadStmt:
+		return false;
+
+	case Ast_UnaryExpr:
+		if (e->UnaryExpr.op.kind == Token_And && cg_expr_rooted_at(e->UnaryExpr.expr, param)) {
+			return true;
+		}
+		return cg_indirect_param_written(e->UnaryExpr.expr, param);
+	case Ast_BinaryExpr:
+		return cg_indirect_param_written(e->BinaryExpr.left, param) || cg_indirect_param_written(e->BinaryExpr.right, param);
+	case Ast_ParenExpr:
+		return cg_indirect_param_written(e->ParenExpr.expr, param);
+	case Ast_SelectorExpr:
+		return cg_indirect_param_written(e->SelectorExpr.expr, param);
+	case Ast_IndexExpr:
+		return cg_indirect_param_written(e->IndexExpr.expr, param) || cg_indirect_param_written(e->IndexExpr.index, param);
+	case Ast_MatrixIndexExpr:
+		return cg_indirect_param_written(e->MatrixIndexExpr.expr, param) ||
+		       cg_indirect_param_written(e->MatrixIndexExpr.row_index, param) ||
+		       cg_indirect_param_written(e->MatrixIndexExpr.column_index, param);
+	case Ast_DerefExpr:
+		return cg_indirect_param_written(e->DerefExpr.expr, param);
+	case Ast_SliceExpr:
+		if (cg_expr_rooted_at(e, param)) return true;
+		return cg_indirect_param_written(e->SliceExpr.expr, param) ||
+		       cg_indirect_param_written(e->SliceExpr.low, param) ||
+		       cg_indirect_param_written(e->SliceExpr.high, param);
+	case Ast_TypeCast:
+		return cg_indirect_param_written(e->TypeCast.expr, param);
+	case Ast_AutoCast:
+		return cg_indirect_param_written(e->AutoCast.expr, param);
+	case Ast_TypeAssertion:
+		return cg_indirect_param_written(e->TypeAssertion.expr, param);
+	case Ast_Ellipsis:
+		if (cg_expr_rooted_at(e->Ellipsis.expr, param)) return true;
+		return cg_indirect_param_written(e->Ellipsis.expr, param);
+	case Ast_TagExpr:
+		return cg_indirect_param_written(e->TagExpr.expr, param);
+	case Ast_FieldValue:
+		return cg_indirect_param_written(e->FieldValue.value, param);
+	case Ast_EnumFieldValue:
+		return cg_indirect_param_written(e->EnumFieldValue.value, param);
+	case Ast_CompoundLit:
+		return cg_ast_list_written(e->CompoundLit.elems, param);
+	case Ast_CallExpr:
+		if (cg_call_forwards_param(&e->CallExpr, param)) return true;
+		return cg_indirect_param_written(e->CallExpr.proc, param) || cg_ast_list_written(e->CallExpr.args, param);
+	case Ast_SelectorCallExpr:
+		if (cg_expr_rooted_at(e->SelectorCallExpr.expr, param)) return true;
+		return cg_indirect_param_written(e->SelectorCallExpr.expr, param) || cg_indirect_param_written(e->SelectorCallExpr.call, param);
+	case Ast_TernaryIfExpr:
+		return cg_indirect_param_written(e->TernaryIfExpr.x, param) || cg_indirect_param_written(e->TernaryIfExpr.cond, param) || cg_indirect_param_written(e->TernaryIfExpr.y, param);
+	case Ast_TernaryWhenExpr:
+		return cg_indirect_param_written(e->TernaryWhenExpr.x, param) || cg_indirect_param_written(e->TernaryWhenExpr.cond, param) || cg_indirect_param_written(e->TernaryWhenExpr.y, param);
+	case Ast_OrElseExpr:
+		return cg_indirect_param_written(e->OrElseExpr.x, param) || cg_indirect_param_written(e->OrElseExpr.y, param);
+	case Ast_OrReturnExpr:
+		return cg_indirect_param_written(e->OrReturnExpr.expr, param);
+	case Ast_OrBranchExpr:
+		return cg_indirect_param_written(e->OrBranchExpr.expr, param);
+	case Ast_ProcLit:
+	case Ast_InlineAsmExpr:
+	case Ast_ProcGroup:
+		return true;
+
+	case Ast_ExprStmt:
+		return cg_indirect_param_written(e->ExprStmt.expr, param);
+	case Ast_AssignStmt:
+		for (isize i = 0; i < e->AssignStmt.lhs.count; i++) {
+			if (cg_expr_rooted_at(e->AssignStmt.lhs[i], param)) return true;
+		}
+		return cg_ast_list_written(e->AssignStmt.lhs, param) || cg_ast_list_written(e->AssignStmt.rhs, param);
+	case Ast_BlockStmt:
+		return cg_ast_list_written(e->BlockStmt.stmts, param);
+	case Ast_IfStmt:
+		return cg_indirect_param_written(e->IfStmt.init, param) || cg_indirect_param_written(e->IfStmt.cond, param) ||
+		       cg_indirect_param_written(e->IfStmt.body, param) || cg_indirect_param_written(e->IfStmt.else_stmt, param);
+	case Ast_WhenStmt:
+		return cg_indirect_param_written(e->WhenStmt.cond, param) || cg_indirect_param_written(e->WhenStmt.body, param) ||
+		       cg_indirect_param_written(e->WhenStmt.else_stmt, param);
+	case Ast_ReturnStmt:
+		return cg_ast_list_written(e->ReturnStmt.results, param);
+	case Ast_ForStmt:
+		return cg_indirect_param_written(e->ForStmt.init, param) || cg_indirect_param_written(e->ForStmt.cond, param) ||
+		       cg_indirect_param_written(e->ForStmt.post, param) || cg_indirect_param_written(e->ForStmt.body, param);
+	case Ast_RangeStmt:
+		if (cg_expr_rooted_at(e->RangeStmt.expr, param)) return true;
+		return cg_ast_list_written(e->RangeStmt.vals, param) || cg_indirect_param_written(e->RangeStmt.expr, param) ||
+		       cg_indirect_param_written(e->RangeStmt.body, param);
+	case Ast_UnrollRangeStmt:
+		if (cg_expr_rooted_at(e->UnrollRangeStmt.expr, param)) return true;
+		return cg_ast_list_written(e->UnrollRangeStmt.args, param) || cg_indirect_param_written(e->UnrollRangeStmt.expr, param) ||
+		       cg_indirect_param_written(e->UnrollRangeStmt.body, param);
+	case Ast_CaseClause:
+		return cg_ast_list_written(e->CaseClause.list, param) || cg_ast_list_written(e->CaseClause.stmts, param);
+	case Ast_SwitchStmt:
+		return cg_indirect_param_written(e->SwitchStmt.init, param) || cg_indirect_param_written(e->SwitchStmt.tag, param) ||
+		       cg_indirect_param_written(e->SwitchStmt.body, param);
+	case Ast_TypeSwitchStmt:
+		return cg_indirect_param_written(e->TypeSwitchStmt.tag, param) || cg_indirect_param_written(e->TypeSwitchStmt.body, param);
+	case Ast_DeferStmt:
+		return cg_indirect_param_written(e->DeferStmt.stmt, param);
+	case Ast_UsingStmt:
+		for (isize i = 0; i < e->UsingStmt.list.count; i++) {
+			if (cg_expr_rooted_at(e->UsingStmt.list[i], param)) return true;
+		}
+		return cg_ast_list_written(e->UsingStmt.list, param);
+	case Ast_ValueDecl:
+		return cg_ast_list_written(e->ValueDecl.values, param);
+	case Ast_ForeignBlockDecl:
+		return cg_indirect_param_written(e->ForeignBlockDecl.body, param);
+
+	default:
+		return true;
+	}
+}
+
 gb_internal void cg_procedure_begin(cgProcedure *p) {
 	if (p == nullptr || p->func == nullptr) {
 		return;
@@ -453,16 +697,20 @@ gb_internal void cg_procedure_begin(cgProcedure *p) {
 			tb_inst_store(p->func, param->dt, param_ptr, param, align, false);
 		} break;
 		case TB_PASSING_INDIRECT: {
-			// NOTE(odin-tilde): copy the aggregate into a callee-owned local.
-			// The caller passes a pointer to (possibly its own) memory, so
-			// Odin pass-by-value semantics require a private copy; it also
-			// makes the parameter's address a plain rematerializable local
-			// instead of a param projection that must stay live in a
-			// register across every call in the function.
+			// NOTE(odin-tilde): the caller passes a pointer to its own memory.
+			// Copy into a local when this body writes the parameter or lets a
+			// pointer into it escape. A body that only reads fields, and only
+			// forwards the value to other by-value parameters, uses the
+			// incoming pointer; each of those callees copies for itself.
 			TB_Node *param = tb_inst_param(p->func, param_index++);
-			param_ptr = tb_inst_local(p->func, size, align);
-			if (size > 0) {
-				tb_inst_memcpy(p->func, param_ptr, param, tb_inst_uint(p->func, TB_TYPE_INT, size), align);
+			bool share = p->body != nullptr && !cg_indirect_param_written(p->body, e);
+			if (share) {
+				param_ptr = param;
+			} else {
+				param_ptr = tb_inst_local(p->func, size, align);
+				if (size > 0) {
+					tb_inst_memcpy(p->func, param_ptr, param, tb_inst_uint(p->func, TB_TYPE_INT, size), align);
+				}
 			}
 		} break;
 		case TB_PASSING_IGNORE:
@@ -598,6 +846,46 @@ gb_internal WORKER_TASK_PROC(cg_procedure_compile_worker_proc) {
 		}
 	}
 	bool stage_filter_active = (stage_fn_filter != nullptr) || (stage_fn_file_buf != nullptr);
+	// TEMP(debug): TILDE_OPT_EXCLUDE_FILE — denylist mirror of TILDE_STAGE_FN_FILE.
+	// Matching procs are pinned to stage 0, everything else keeps full opt.
+	// Bisect tool for layout-sensitive miscompiles (see PROGRESS 2026-11-22).
+	static gb_thread_local char *opt_exclude_buf = nullptr;
+	static gb_thread_local bool opt_exclude_inited = false;
+	if (!opt_exclude_inited) {
+		opt_exclude_inited = true;
+		char const *xf = getenv("TILDE_OPT_EXCLUDE_FILE");
+		if (xf != nullptr) {
+			FILE *f = fopen(xf, "rb");
+			if (f != nullptr) {
+				fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+				opt_exclude_buf = (char*)malloc(sz + 1);
+				if (fread(opt_exclude_buf, 1, sz, f) == (size_t)sz) { opt_exclude_buf[sz] = 0; }
+				else { free(opt_exclude_buf); opt_exclude_buf = nullptr; }
+				fclose(f);
+			}
+		}
+	}
+	bool opt_xexclude = false;
+	if (opt_exclude_buf != nullptr && !stage_filter_active) {
+		char namebuf[1024];
+		isize nxlen = gb_min(cast(isize)p->name.len, cast(isize)gb_size_of(namebuf)-1);
+		gb_memmove(namebuf, p->name.text, nxlen);
+		namebuf[nxlen] = 0;
+		for (char *lp = opt_exclude_buf; lp != nullptr && *lp != 0 && !opt_xexclude; ) {
+			char *eol = strchr(lp, '\n');
+			size_t llen = eol ? (size_t)(eol - lp) : strlen(lp);
+			while (llen > 0 && (lp[llen-1] == '\r' || lp[llen-1] == ' ' || lp[llen-1] == '\t')) llen--;
+			if (llen > 0 && lp[0] != '#') {
+				char linebuf[512];
+				size_t cplen = gb_min(llen, gb_size_of(linebuf)-1);
+				gb_memmove(linebuf, lp, cplen);
+				linebuf[cplen] = 0;
+				if (strstr(namebuf, linebuf) != nullptr) opt_xexclude = true;
+			}
+			lp = eol ? eol + 1 : nullptr;
+		}
+		if (opt_xexclude) { tb__set_opt_stage_override(0); }
+	}
 	if (stage_filter_active) {
 		char namebuf[1024];
 		isize nlen2 = gb_min(cast(isize)p->name.len, cast(isize)gb_size_of(namebuf)-1);
@@ -634,7 +922,7 @@ gb_internal WORKER_TASK_PROC(cg_procedure_compile_worker_proc) {
 		}
 	}
 	tb_opt_peeps_only(p->func, ws);
-	if (p->force_peeps_only || stage_filter_active) {
+	if (p->force_peeps_only || stage_filter_active || opt_xexclude) {
 		tb__set_opt_stage_override(-1);
 	}
 
@@ -1364,7 +1652,76 @@ gb_internal cgValue cg_build_call_expr_internal(cgProcedure *p, Ast *expr) {
 		return cg_value_multi2(cg_value(hi, t_u64), cg_value(lo, t_u64), res_type);
 	}
 
-	{
+	// PATCH(odin-tilde): core math's is_nan/is_inf/sqrt_f32 are plain procs,
+	// so every NaN/Inf argument check inside atan2_f64 & co stays a
+	// two-level call (is_nan_f64 -> classify_f64); sqrt_f32 is an outlined
+	// wrapper around intrinsics.sqrt. LLVM inlines all of these down to
+	// single compares/fsqrt. Lower the f32/f64 leaf forms to exactly what
+	// an Odin source `x != x`, `x == inf` and intrinsics.sqrt produce.
+	if (proc_entity != nullptr && proc_entity->kind == Entity_Procedure &&
+	    proc_entity->pkg != nullptr && proc_entity->pkg->name == "math") {
+		String math_leaf_name = proc_entity->token.string;
+		bool is_nan_form  = math_leaf_name == "is_nan_f32"  || math_leaf_name == "is_nan_f64";
+		bool is_inf_form  = math_leaf_name == "is_inf_f32"  || math_leaf_name == "is_inf_f64";
+		bool is_sqrt_form = math_leaf_name == "sqrt_f32"    || math_leaf_name == "sqrt_f64";
+		bool arg_count_ok = (is_nan_form && ce->args.count == 1) ||
+		                    (is_inf_form && (ce->args.count == 1 || ce->args.count == 2)) ||
+		                    (is_sqrt_form && ce->args.count == 1);
+		if (arg_count_ok) {
+			cgValue x = cg_flatten_value(p, cg_build_expr(p, ce->args[0]));
+			Type *xt = base_type(x.type);
+			if (is_type_float(xt) && (type_size_of(xt) == 4 || type_size_of(xt) == 8)) {
+				if (is_sqrt_form) {
+					return cg_value(tb_inst_fsqrt(p->func, x.node), x.type);
+				}
+				if (is_nan_form) {
+					return cg_value(tb_inst_cmp_ne(p->func, x.node, x.node), t_bool);
+				}
+				i64 sign = 0; // is_inf's sign defaults to 0 (either infinity)
+				if (ce->args.count == 2) {
+					TypeAndValue sv = type_and_value_of_expr(ce->args[1]);
+					if (sv.mode == Addressing_Constant && sv.value.kind == ExactValue_Integer) {
+						sign = exact_value_to_i64(sv.value);
+					}
+				}
+				bool f32_kind = type_size_of(xt) == 4;
+				TB_Node *inf = f32_kind
+					? tb_inst_float32(p->func, __builtin_inff())
+					: tb_inst_float64(p->func, __builtin_inf());
+				if (sign < 0) {
+					inf = f32_kind
+						? tb_inst_float32(p->func, -__builtin_inff())
+						: tb_inst_float64(p->func, -__builtin_inf());
+					return cg_value(tb_inst_cmp_eq(p->func, x.node, inf), t_bool);
+				}
+				if (sign > 0) {
+					return cg_value(tb_inst_cmp_eq(p->func, x.node, inf), t_bool);
+				}
+				// is_inf(x, 0): fabs(x) == +inf. TB_FABS only has an a64
+				// lowering (x64's node_constraint tb_todos on it — atomics/
+				// rng_normal_probe failed to build); elsewhere expand to
+				// the exact equivalent x == +inf || x == -inf.
+				if (build_context.metrics.arch == TargetArch_arm64) {
+					TB_Node *cand = tb_inst_fabs(p->func, x.node);
+					return cg_value(tb_inst_cmp_eq(p->func, cand, inf), t_bool);
+				}
+				TB_Node *ninf = f32_kind
+					? tb_inst_float32(p->func, -__builtin_inff())
+					: tb_inst_float64(p->func, -__builtin_inf());
+				TB_Node *pos = tb_inst_cmp_eq(p->func, x.node, inf);
+				TB_Node *neg = tb_inst_cmp_eq(p->func, x.node, ninf);
+				return cg_value(tb_inst_or(p->func, pos, neg), t_bool);
+			}
+		}
+	}
+
+	// Bodyless imports and @(objc_is_implementation) methods are message
+	// sends. A method that has its own body on a non-implementation class
+	// (the Foundation wrappers) stays a normal call.
+	bool is_objc_call = proc_entity != nullptr && proc_entity->kind == Entity_Procedure &&
+		proc_entity->Procedure.is_objc_impl_or_import;
+
+	if (!is_objc_call) {
 		cgValue inlined = {};
 		if (cg_try_build_force_inline_call(p, expr, proc_entity, &inlined)) {
 			return inlined;
@@ -1391,7 +1748,10 @@ gb_internal cgValue cg_build_call_expr_internal(cgProcedure *p, Ast *expr) {
 		}
 	}
 
-	if (value.node == nullptr) {
+	if (is_objc_call) {
+		// The callee is objc_msgSend, not this procedure's symbol.
+		value = cg_value(tb_inst_uint(p->func, TB_TYPE_PTR, 0), proc_entity->type);
+	} else if (value.node == nullptr) {
 		value = cg_build_expr(p, proc_expr);
 	}
 	if (value.kind == cgValue_Addr) {
@@ -1575,7 +1935,7 @@ gb_internal cgValue cg_build_call_expr_internal(cgProcedure *p, Ast *expr) {
 	isize final_count = is_c_vararg ? args.count : internal_param_count;
 	auto call_args = slice(args, 0, final_count);
 
-	cgValue result = cg_emit_call(p, value, call_args);
+	cgValue result = is_objc_call ? cg_objc_auto_send(p, expr, call_args) : cg_emit_call(p, value, call_args);
 
 	// NOTE(odin-tilde): @(deferred_in/out=...) procedure attributes — mirrors
 	// lb_build_call_expr: after the call, register the associated deferred

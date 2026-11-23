@@ -357,6 +357,7 @@ gb_internal void cg_push_context_onto_stack_from_implicit_parameter(cgProcedure 
 gb_internal isize cg_global_const_calculate_region_count(ExactValue const &value, Type *type);
 gb_internal i64   cg_global_const_calculate_region_count_from_basic_type(Type *type);
 gb_internal bool  cg_global_const_add_region(cgModule *m, ExactValue const &value, Type *type, TB_Global *global, i64 offset);
+gb_internal bool  cg_global_const_add_region_dst(cgModule *m, ExactValue const &value, Type *dst, Ast *expr, TB_Global *global, i64 offset);
 
 // Small aggregates (<= 8 bytes, e.g. [3]u8 RGB_Pixel) are classified
 // TB_PASSING_DIRECT on System-V and travel in a single GPR as an integer
@@ -442,6 +443,11 @@ gb_internal cgValue cg_address_from_load_or_generate_local(cgProcedure *p, cgVal
 gb_internal cgValue cg_copy_value_to_ptr(cgProcedure *p, cgValue value, Type *original_type, isize min_alignment);
 
 gb_internal cgValue cg_build_call_expr(cgProcedure *p, Ast *expr);
+gb_internal cgValue cg_objc_auto_send(cgProcedure *p, Ast *expr, Slice<cgValue> const &args);
+
+gb_internal cgProcedure *cg_procedure_create_dummy(cgModule *m, String const &link_name, Type *type, TB_Linkage linkage);
+gb_internal void cg_procedure_begin(cgProcedure *p);
+gb_internal void cg_procedure_end(cgProcedure *p);
 
 gb_internal void cg_build_return_stmt(cgProcedure *p, Slice<Ast *> const &return_results);
 gb_internal void cg_build_return_stmt_internal(cgProcedure *p, Slice<cgValue> const &results);
