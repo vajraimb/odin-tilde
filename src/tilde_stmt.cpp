@@ -1465,8 +1465,12 @@ gb_internal void cg_build_return_stmt_internal(cgProcedure *p, Slice<cgValue> co
 			} else {
 				GB_ASSERT(result.kind == cgValue_Value);
 				TB_DataType st = result.node->dt;
-				GB_ASSERT(st.type == dt.type ||
-				          (st.type == TB_TAG_BOOL && TB_IS_INTEGER_TYPE(dt)));
+				if (!(st.type == dt.type || (st.type == TB_TAG_BOOL && TB_IS_INTEGER_TYPE(dt)))) {
+					Type *rt = p->type->Proc.results->Tuple.variables[p->type->Proc.result_count-1]->type;
+					GB_PANIC("return value/prototype mismatch in %.*s: proc returns %s (%d bytes, tb tag %d), value is %s (tb tag %d)",
+					         LIT(p->name), type_to_string(rt), (int)type_size_of(rt), (int)dt.type,
+					         type_to_string(result.type), (int)st.type);
+				}
 				if (st.raw == dt.raw) {
 					final_res = result.node;
 				} else if (st.type == TB_TAG_BOOL) {
@@ -3518,8 +3522,9 @@ gb_internal void cg_build_stmt(cgProcedure *p, Ast *node) {
 	p->curr_stmt = node;
 
 	// after a terminator the current label is dead: skip any following
-	// statements (same policy as the LLVM backend's lb_build_stmt)
-	if (cg_tb_dead(p->func)) {
+	// statements (same policy as the LLVM backend's lb_build_stmt).
+	// No TB function (its link name was taken) means no builder at all.
+	if (p->func == nullptr || cg_tb_dead(p->func)) {
 		return;
 	}
 

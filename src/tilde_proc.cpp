@@ -154,6 +154,19 @@ gb_internal cgProcedure *cg_procedure_create(cgModule *m, Entity *entity, bool i
 		}
 		p->symbol = cast(TB_Symbol *)tb_extern_create(m->mod, link_name.len, cast(char const *)link_name.text, TB_EXTERNAL_SO_LOCAL);
 	}
+	// PATCH(odin-tilde): honour @(linkage="...") like LLVM's
+	// lb_set_linkage_from_entity_flags. A `strong` procedure is an external
+	// symbol — without this it stayed private (nm shows 't', not 'T') and
+	// `-build-mode:shared` / `dll` failed to link for every package:
+	// base/runtime's `_odin_entry_point` is declared
+	// @(link_name=..., linkage="strong") and the linker is told to call it
+	// with -init. `internal` forces private even when exported. `weak` /
+	// `link_once` have no TB linkage and are left as they were.
+	if (entity->flags & EntityFlag_CustomLinkage_Strong) {
+		linkage = TB_LINKAGE_PUBLIC;
+	} else if (entity->flags & EntityFlag_CustomLinkage_Internal) {
+		linkage = TB_LINKAGE_PRIVATE;
+	}
 	if (p->name == "main") {
 		// TODO(bill): figure out when this should be public or not
 		linkage = TB_LINKAGE_PUBLIC;
@@ -1025,7 +1038,14 @@ gb_internal void cg_procedure_end(cgProcedure *p) {
 }
 
 gb_internal void cg_procedure_generate(cgProcedure *p) {
-	if (p->body == nullptr) {
+	// PATCH(odin-tilde): a body whose TB function could not be created has no
+	// builder to build into. tb_function_create answers NULL when the link
+	// name is already taken — the checker reports "Non unique linking name"
+	// for it (vendor/libc-shim on darwin), but code generation of a package
+	// can start before those errors are printed, and the body then asked for
+	// a builder outside any function (assertion in cg_tb_g). begin/end
+	// already guard this; generate did not.
+	if (p == nullptr || p->body == nullptr || p->func == nullptr) {
 		return;
 	}
 

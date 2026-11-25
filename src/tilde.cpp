@@ -97,6 +97,15 @@ gb_internal TB_DataType cg_data_type(Type *t) {
 		// PATCH(odin-tilde): enums are represented as their underlying integer
 		return cg_data_type(t->Enum.base_type);
 
+	case Type_BitField:
+		// PATCH(odin-tilde): a bit_field value moves as its backing integer —
+		// LLVM lowers it to `{ backing }`, which every ABI passes, returns,
+		// loads and stores exactly like that integer. It used to fall through
+		// to the void default, so whole bit_field values were only ever
+		// handled as addresses and `-> Memory` (bit_field u64) returns hit the
+		// return-statement type check (core/rexcode/isa/x86/tests).
+		return cg_data_type(t->BitField.backing_type);
+
 	}
 
 	// unknown
@@ -405,7 +414,14 @@ gb_internal bool cg_global_variables_create(cgModule *m, Array<cgGlobalVariable>
 		} else if (is_export) {
 			linkage = TB_LINKAGE_PUBLIC;
 		}
-		// lb_set_linkage_from_entity_flags(m, g.value, e->flags);
+		// PATCH(odin-tilde): was a commented-out lb_set_linkage_from_entity_flags.
+		// `strong` means an externally visible definition; `internal` forces
+		// private. `weak` / `link_once` have no TB linkage and are left alone.
+		if (e->flags & EntityFlag_CustomLinkage_Strong) {
+			linkage = TB_LINKAGE_PUBLIC;
+		} else if (e->flags & EntityFlag_CustomLinkage_Internal) {
+			linkage = TB_LINKAGE_PRIVATE;
+		}
 
 		TB_DebugType *debug_type = cg_debug_type(m, e->type);
 
@@ -506,7 +522,9 @@ gb_internal void cg_global_variables_initialize(cgProcedure *p, Array<cgGlobalVa
 }
 
 
-gb_global bool cg_tb_verbose_codegen = true; // TEMP debug
+// 调试开关：TILDE_VERBOSE_CODEGEN=1 时每个过程向 stderr 打一行（默认静默——
+// 之前这里的 true 会把全部 [tilde] proto/codegen 行混进每次编译的输出）。
+gb_global bool cg_tb_verbose_codegen = getenv("TILDE_VERBOSE_CODEGEN") != nullptr;
 
 gb_internal void cg_add_foreign_library_path(cgModule *m, Entity *e) {
 	if (e == nullptr) {

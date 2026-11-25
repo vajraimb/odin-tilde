@@ -177,13 +177,43 @@ gb_internal void cg_write_uint_at_ptr(void *dst, u64 i, Type *original_type) {
 	cg_write_big_int_at_ptr(dst, &v.value_integer, original_type);
 }
 
+// PATCH(odin-tilde): `#load(file, []T)` reaches the backend as a String
+// value (the file's bytes) typed as a slice of T. The slice points at the
+// embedded bytes and its length is bytes / size_of(T), truncated — measured
+// from LLVM: a 25-byte file loaded as []struct{size 10} has len 2, as []i16
+// it has len 12. Only string / u8 slices used to be accepted here; any other
+// element type panicked the compiler (core/rexcode/isa/*/tests, 12 ISAs).
+gb_internal i64 cg_const_string_elem_len(String const &str, Type *type) {
+	Type *bt = base_type(type);
+	if (bt != nullptr && bt->kind == Type_Slice) {
+		i64 elem_size = type_size_of(core_type(bt->Slice.elem));
+		if (elem_size > 0) {
+			return str.len / elem_size;
+		}
+	}
+	return str.len;
+}
+
+// Alignment for the embedded bytes of a string/`#load` constant: a slice of
+// wider elements must point at properly aligned storage.
+gb_internal i64 cg_const_string_data_align(Type *type) {
+	Type *bt = base_type(type);
+	if (bt != nullptr && bt->kind == Type_Slice) {
+		return gb_max(type_align_of(bt->Slice.elem), 1);
+	}
+	return 1;
+}
+
 gb_internal TB_Global *cg_global_const_string(cgModule *m, String const &str, Type *type, TB_Global *global, i64 offset) {
 	// NOTE(odin-tilde): a string constant may also be typed []u8 (constant
 	// `[]u8("...")` conversion, seen in compress) — a slice is layout
 	// identical to a string {ptr, len}, so it shares the 8-bit path below.
+	// Any other slice type is a `#load` (see cg_const_string_elem_len).
 	Type *bt_str = base_type(type);
-	bool is_u8_slice = bt_str->kind == Type_Slice && is_type_u8(core_type(bt_str->Slice.elem));
-	GB_ASSERT(is_type_string(type) || is_type_cstring(type) || is_type_string16(type) || is_type_cstring16(type) || is_u8_slice);
+	bool is_slice = bt_str->kind == Type_Slice;
+	if (!(is_type_string(type) || is_type_cstring(type) || is_type_string16(type) || is_type_cstring16(type) || is_slice)) {
+		GB_PANIC("constant string written with destination type %s (base %s)", type_to_string(type), type_to_string(bt_str));
+	}
 
 	// LLVM uses a null data pointer for an empty string/string16/slice.
 	// A rodata pointer makes delete("") a bad free.
@@ -238,7 +268,7 @@ gb_internal TB_Global *cg_global_const_string(cgModule *m, String const &str, Ty
 	String name = cg_generated_name(m, nullptr, "csb");
 	TB_Global *str_global = tb_global_create(m->mod, name.len, cast(char const *)name.text, nullptr, TB_LINKAGE_PRIVATE);
 	i64 size = str.len+1;
-	tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), str_global, size, 1, 1);
+	tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), str_global, size, cg_const_string_data_align(type), 1);
 	u8 *data = cast(u8 *)tb_global_add_region(m->mod, str_global, 0, size);
 	gb_memcopy(data, str.text, str.len);
 	data[str.len] = 0;
@@ -258,7 +288,7 @@ gb_internal TB_Global *cg_global_const_string(cgModule *m, String const &str, Ty
 
 	tb_global_add_symbol_reloc(m->mod, global, offset+0, cast(TB_Symbol *)str_global);
 	void *len_ptr = tb_global_add_region(m->mod, global, offset+build_context.int_size, build_context.int_size);
-	cg_write_int_at_ptr(len_ptr, str.len, t_int);
+	cg_write_int_at_ptr(len_ptr, cg_const_string_elem_len(str, type), t_int);
 
 	return global;
 }
@@ -333,6 +363,7 @@ gb_internal i64 cg_global_const_calculate_region_count_from_basic_type(Type *typ
 
 	case Type_Enum:
 	case Type_BitSet:
+	case Type_BitField:
 		return 1;
 
 
@@ -463,6 +494,19 @@ gb_internal isize cg_global_const_calculate_region_count(ExactValue const &value
 		ast_node(cl, CompoundLit, value.value_compound);
 		Type *bt = base_type(type);
 		switch (bt->kind) {
+		case Type_Basic:
+		case Type_Enum:
+		case Type_Pointer:
+		case Type_MultiPointer:
+		case Type_Proc:
+			// PATCH(odin-tilde): the checker folds a selector on a bit_field
+			// CONSTANT (`G1.a` where `G1 :: Flags{a = true}`) into a constant
+			// typed as the FIELD but still holding the WHOLE compound literal.
+			// A scalar type cannot hold a compound: nothing is written (the
+			// storage stays zero), which is exactly what LLVM's constant path
+			// yields for the same value. Used to be a compiler panic.
+			return 0;
+
 		case Type_Struct:
 			// PATCH(odin-tilde): empty compound literals (`T{}`) have no
 			// elems to inspect — guard before peeking at elems[0].
@@ -551,6 +595,9 @@ gb_internal isize cg_global_const_calculate_region_count(ExactValue const &value
 		} break;
 
 		case Type_BitSet:
+			return 1;
+		case Type_BitField:
+			// one packed storage region (see cg_global_const_bit_field)
 			return 1;
 		case Type_Matrix:
 			return 1;
@@ -954,6 +1001,46 @@ gb_internal bool cg_global_const_add_region_dst(cgModule *m, ExactValue const &v
 	return cg_global_const_add_region(m, value, dst, global, offset);
 }
 
+// PATCH(odin-tilde): constant storage for a bit_field (mirrors LLVM's
+// lb_const_value_bit_field). Each named field is OR-ed into the backing
+// storage at its bit offset; fields the literal leaves out stay zero. The
+// bits are written as one little-endian stream, which is byte-identical
+// to both of LLVM's layouts (single-integer backing, and array-of-integer
+// backing where a field's bits continue into the next element).
+// core/rexcode/isa/* (all 12 ISAs) is built on `Encoding_Flags ::
+// bit_field` constants and used to panic the compiler before this existed.
+gb_internal void cg_global_const_bit_field(cgModule *m, Type *type, Ast *value_compound, TB_Global *global, i64 offset) {
+	ast_node(cl, CompoundLit, value_compound);
+	Type *bt = base_type(type);
+	i64 size = type_size_of(bt);
+	u8 *bytes = cast(u8 *)tb_global_add_region(m->mod, global, offset, size);
+	gb_zero_size(bytes, size);
+
+	for (Ast *elem : cl->elems) {
+		if (elem->kind != Ast_FieldValue) {
+			continue;
+		}
+		ast_node(fv, FieldValue, elem);
+		if (fv->value->tav.mode != Addressing_Constant) {
+			continue;
+		}
+		Selection sel = lookup_field(bt, fv->field->Ident.interned, false);
+		if (!sel.is_bit_field || sel.index.count != 1) {
+			continue;
+		}
+		i64 index = sel.index[0];
+		i64 bit_offset = bt->BitField.bit_offsets[index];
+		i64 bit_size = bt->BitField.bit_sizes[index];
+		u64 v = exact_value_to_u64(fv->value->tav.value);
+		for (i64 k = 0; k < bit_size && k < 64; k++) {
+			if ((v >> k) & 1u) {
+				i64 bit = bit_offset + k;
+				bytes[bit >> 3] |= cast(u8)(1u << (bit & 7));
+			}
+		}
+	}
+}
+
 gb_internal TB_Global *cg_global_const_comp_literal(cgModule *m, Type *original_type, ExactValue const &value, TB_Global *global, i64 base_offset) {
 	GB_ASSERT(value.kind == ExactValue_Compound);
 	Ast *value_compound = value.value_compound;
@@ -1016,6 +1103,22 @@ gb_internal TB_Global *cg_global_const_comp_literal(cgModule *m, Type *original_
 	i64 bt_size = type_size_of(bt);
 
 	switch (bt->kind) {
+	case Type_Basic:
+	case Type_Enum:
+	case Type_Pointer:
+	case Type_MultiPointer:
+	case Type_Proc:
+		// PATCH(odin-tilde): scalar destination handed a compound value —
+		// the checker's bit_field-constant selector folding does this (see
+		// the matching case in cg_global_const_calculate_region_count).
+		// Write nothing; the zeroed storage matches LLVM's result.
+		return global;
+
+	case Type_BitField:
+		// PATCH(odin-tilde): packed bit storage — see cg_global_const_bit_field.
+		cg_global_const_bit_field(m, bt, value_compound, global, base_offset);
+		return global;
+
 	case Type_Struct:
 		if (cl->elems[0]->kind == Ast_FieldValue) {
 			isize elem_count = cl->elems.count;
@@ -1409,8 +1512,8 @@ gb_internal cgValue cg_const_value(cgProcedure *p, Type *type, ExactValue const 
 			// sys/posix) — a slice is layout identical to a string
 			// {ptr, len}, so it shares the u8 path below.
 			Type *bt_str = base_type(type);
-			bool is_u8_slice = bt_str->kind == Type_Slice && is_type_u8(core_type(bt_str->Slice.elem));
-			GB_ASSERT(is_type_string(type) || is_u8_slice);
+			bool is_slice = bt_str->kind == Type_Slice;
+			GB_ASSERT(is_type_string(type) || is_slice);
 			cgModule *m = p->module;
 
 			String str = value.value_string;
@@ -1466,7 +1569,7 @@ gb_internal cgValue cg_const_value(cgProcedure *p, Type *type, ExactValue const 
 			TB_Global *cstr_global = tb_global_create(m->mod, name.len, cast(char const *)name.text, nullptr, TB_LINKAGE_PRIVATE);
 
 			i64 size = str.len+1;
-			tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), cstr_global, size, 1, 1);
+			tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), cstr_global, size, cg_const_string_data_align(type), 1);
 			u8 *data = cast(u8 *)tb_global_add_region(m->mod, cstr_global, 0, size);
 			gb_memcopy(data, str.text, str.len);
 			data[str.len] = 0;
@@ -1480,9 +1583,9 @@ gb_internal cgValue cg_const_value(cgProcedure *p, Type *type, ExactValue const 
 			TB_Global *str_global = tb_global_create(m->mod, str_name.len, cast(char const *)str_name.text, cg_debug_type(m, type), TB_LINKAGE_PRIVATE);
 			tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), str_global, type_size_of(type), type_align_of(type), 2);
 
-			tb_global_add_symbol_reloc(m->mod, str_global, 0, cast(TB_Symbol *)cstr_global);
-			void *len_ptr = tb_global_add_region(m->mod, str_global, build_context.int_size, build_context.int_size);
-			cg_write_int_at_ptr(len_ptr, str.len, t_int);
+				tb_global_add_symbol_reloc(m->mod, str_global, 0, cast(TB_Symbol *)cstr_global);
+				void *len_ptr = tb_global_add_region(m->mod, str_global, build_context.int_size, build_context.int_size);
+				cg_write_int_at_ptr(len_ptr, cg_const_string_elem_len(str, type), t_int);
 
 			TB_Node *s = tb_inst_get_symbol_address(p->func, cast(TB_Symbol *)str_global);
 			return cg_lvalue_addr(s, type);

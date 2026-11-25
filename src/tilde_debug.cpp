@@ -528,6 +528,12 @@ gb_internal TB_DebugType *cg_debug_type_internal(cgModule *m, Type *type) {
 		break;
 	case Type_BitSet:
 		return cg_debug_type(m, bit_set_to_int(type));
+	case Type_BitField:
+		// PATCH(odin-tilde): prototypes describe a bit_field as its backing
+		// integer (matches cg_data_type). Falling through to the void default
+		// made a `-> Memory` (bit_field u64) prototype declare a non-integer
+		// return and the return statement's value/prototype check failed.
+		return cg_debug_type(m, base_type(type)->BitField.backing_type);
 	case Type_SimdVector:
 		{
 			// NOTE(odin-tilde): TB's ABI classification treats ARRAY debug
