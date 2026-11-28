@@ -542,6 +542,14 @@ gb_internal void cg_add_foreign_library_path(cgModule *m, Entity *e) {
 	mutex_unlock(&ld->foreign_mutex);
 }
 
+// Stable stand-in for pos.file_id in everything that reaches the output:
+// file_id is the import-discovery index, whose value depends on thread
+// scheduling; stable_id is the path-ordered rank assigned by the parser.
+gb_internal i32 cg_file_stable_id(TokenPos pos) {
+	AstFile *file = (0 < pos.file_id && pos.file_id < global_files.count) ? global_files[pos.file_id] : nullptr;
+	return file ? file->stable_id : 0;
+}
+
 // NOTE(odin-tilde): deterministic build support — see the comment on
 // entity_ranks/entity_ordinals in cgModule (tilde.hpp).
 gb_internal int cg_entity_deterministic_cmp(void const *a, void const *b) {
@@ -566,7 +574,9 @@ gb_internal int cg_entity_deterministic_cmp(void const *a, void const *b) {
 		c = string_compare(ta, tb);
 		if (c != 0) return c;
 	}
-	if (ea->token.pos.file_id != eb->token.pos.file_id) return ea->token.pos.file_id < eb->token.pos.file_id ? -1 : 1;
+	i32 file_a = cg_file_stable_id(ea->token.pos);
+	i32 file_b = cg_file_stable_id(eb->token.pos);
+	if (file_a != file_b) return file_a < file_b ? -1 : 1;
 	if (ea->token.pos.line   != eb->token.pos.line)   return ea->token.pos.line   < eb->token.pos.line   ? -1 : 1;
 	if (ea->token.pos.column != eb->token.pos.column) return ea->token.pos.column < eb->token.pos.column ? -1 : 1;
 	if (ea->kind != eb->kind) return ea->kind < eb->kind ? -1 : 1;
@@ -715,6 +725,10 @@ gb_internal cgModule *cg_module_create(Checker *c) {
 	map_init(&m->map_cell_info_map);
 	string_map_init(&m->generated_globals_by_name);
 	string_map_init(&m->generated_procs_by_name);
+	string_map_init(&m->string_data);
+	string_map_init(&m->string_head);
+	string_map_init(&m->string_data16);
+	string_map_init(&m->string_head16);
 
 	array_init(&m->single_threaded_procedure_queue, heap_allocator());
 
@@ -746,6 +760,10 @@ gb_internal void cg_module_destroy(cgModule *m) {
 	map_destroy(&m->map_cell_info_map);
 	string_map_destroy(&m->generated_globals_by_name);
 	string_map_destroy(&m->generated_procs_by_name);
+	string_map_destroy(&m->string_data);
+	string_map_destroy(&m->string_head);
+	string_map_destroy(&m->string_data16);
+	string_map_destroy(&m->string_head16);
 
 	array_free(&m->single_threaded_procedure_queue);
 

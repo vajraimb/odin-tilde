@@ -7033,6 +7033,41 @@ gb_internal ParseFileError process_imported_file(Parser *p, ImportedFile importe
 }
 
 
+gb_internal GB_COMPARE_PROC(package_path_cmp) {
+	AstPackage *x = *cast(AstPackage **)a;
+	AstPackage *y = *cast(AstPackage **)b;
+	return string_compare(x->fullpath, y->fullpath);
+}
+
+gb_internal GB_COMPARE_PROC(ast_file_path_cmp) {
+	AstFile *x = *cast(AstFile **)a;
+	AstFile *y = *cast(AstFile **)b;
+	return string_compare(x->fullpath, y->fullpath);
+}
+
+// NOTE(odin-tilde): reproducible frontend order. Packages are appended in
+// import-discovery order and a package's files in parse-completion order;
+// both depend on thread scheduling, yet they decide pkg->id, the import
+// graph order (pkg->order, and with it the @init/@fini order), the
+// declaration order and the entity ids. Sorting by path makes all of that
+// reproducible. file->id itself cannot be renumbered (it is embedded in
+// every token position), so every file also gets a stable_id for the things
+// that leak into the output, i.e. symbol names.
+gb_internal void parser_order_deterministically(Parser *p) {
+	gb_sort_array(p->packages.data, p->packages.count, package_path_cmp);
+
+	i32 next_stable_id = 0;
+	for_array(i, p->packages) {
+		AstPackage *pkg = p->packages[i];
+		pkg->id = cast(i32)(i+1);
+		gb_sort_array(pkg->files.data, pkg->files.count, ast_file_path_cmp);
+		for (AstFile *file : pkg->files) {
+			file->stable_id = 1 + next_stable_id;
+			next_stable_id += 1;
+		}
+	}
+}
+
 gb_internal ParseFileError parse_packages(Parser *p, String init_filename) {
 	GB_ASSERT(init_filename.text[init_filename.len] == 0);
 
@@ -7101,6 +7136,8 @@ gb_internal ParseFileError parse_packages(Parser *p, String init_filename) {
 	}
 	
 	thread_pool_wait();
+
+	parser_order_deterministically(p);
 
 	for (ParseFileErrorNode *node = p->file_error_head; node != nullptr; node = node->next) {
 		if (node->err != ParseFile_None) {

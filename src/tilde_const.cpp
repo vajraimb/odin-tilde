@@ -204,6 +204,81 @@ gb_internal i64 cg_const_string_data_align(Type *type) {
 	return 1;
 }
 
+// NOTE(odin-tilde): string constants are interned by content. Codegen
+// creates them from every worker thread, so the counter that used to number
+// them handed the numbers out in worker-interleaving order; the export
+// layout orders same-ordinal globals by name, so the same string sat at a
+// different address on every build. The name is a hash of the content now,
+// which also merges identical strings (LLVM pools them too).
+gb_internal TB_Global *cg_string_const_data(cgModule *m, String const &str, bool utf16, i64 align) {
+	StringMap<TB_Global *> *map = utf16 ? &m->string_data16 : &m->string_data;
+	char buf[64] = {};
+	isize n = gb_snprintf(buf, gb_size_of(buf)-1, "%s$m$%016llx", utf16 ? "csb16" : "csb",
+	                      cast(unsigned long long)gb_murmur64(str.text, str.len));
+	String name = make_string(cast(u8 *)buf, n-1);
+	StringHashKey key = string_hash_string(name);
+
+	TB_Global *g = nullptr;
+	mutex_lock(&m->string_const_mutex);
+	TB_Global **found = string_map_get(map, key);
+	if (found != nullptr) {
+		g = *found;
+	} else {
+		String perm_name = make_string(cast(u8 *)gb_alloc_str_len(permanent_allocator(), buf, n-1), n-1);
+		g = tb_global_create(m->mod, perm_name.len, cast(char const *)perm_name.text, nullptr, TB_LINKAGE_PRIVATE);
+		i64 size;
+		if (utf16) {
+			TEMPORARY_ALLOCATOR_GUARD();
+			String16 s16 = string_to_string16(temporary_allocator(), str);
+			size = (s16.len+1)*2;
+			tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), g, size, 2, 1);
+			u8 *data = cast(u8 *)tb_global_add_region(m->mod, g, 0, size);
+			gb_memcopy(data, s16.text, s16.len*2);
+			data[s16.len*2+0] = 0;
+			data[s16.len*2+1] = 0;
+		} else {
+			size = str.len+1;
+			tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), g, size, align, 1);
+			u8 *data = cast(u8 *)tb_global_add_region(m->mod, g, 0, size);
+			gb_memcopy(data, str.text, str.len);
+			data[str.len] = 0;
+		}
+		string_map_set(map, perm_name, g);
+	}
+	mutex_unlock(&m->string_const_mutex);
+	return g;
+}
+
+// the {ptr, len} global of a string constant; the element length of a []T
+// conversion depends on T, so the type is part of the key
+gb_internal TB_Global *cg_string_const_head(cgModule *m, String const &str, Type *type, bool utf16) {
+	StringMap<TB_Global *> *map = utf16 ? &m->string_head16 : &m->string_head;
+	TEMPORARY_ALLOCATOR_GUARD();
+	gbString ts = type_to_string(type);
+	u64 type_hash = gb_murmur64(ts, gb_string_length(ts));
+	gb_string_free(ts);
+
+	char buf[96] = {};
+	isize n = gb_snprintf(buf, gb_size_of(buf)-1, "%s$m$%016llx$%016llx", utf16 ? "cstr16" : "cstr",
+	                      cast(unsigned long long)gb_murmur64(str.text, str.len), cast(unsigned long long)type_hash);
+	String name = make_string(cast(u8 *)buf, n-1);
+	StringHashKey key = string_hash_string(name);
+
+	TB_Global *g = nullptr;
+	mutex_lock(&m->string_const_mutex);
+	TB_Global **found = string_map_get(map, key);
+	if (found != nullptr) {
+		g = *found;
+	} else {
+		String perm_name = make_string(cast(u8 *)gb_alloc_str_len(permanent_allocator(), buf, n-1), n-1);
+		g = tb_global_create(m->mod, perm_name.len, cast(char const *)perm_name.text, cg_debug_type(m, type), TB_LINKAGE_PRIVATE);
+		tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), g, type_size_of(type), type_align_of(type), 2);
+		string_map_set(map, perm_name, g);
+	}
+	mutex_unlock(&m->string_const_mutex);
+	return g;
+}
+
 gb_internal TB_Global *cg_global_const_string(cgModule *m, String const &str, Type *type, TB_Global *global, i64 offset) {
 	// NOTE(odin-tilde): a string constant may also be typed []u8 (constant
 	// `[]u8("...")` conversion, seen in compress) — a slice is layout
@@ -215,13 +290,13 @@ gb_internal TB_Global *cg_global_const_string(cgModule *m, String const &str, Ty
 		GB_PANIC("constant string written with destination type %s (base %s)", type_to_string(type), type_to_string(bt_str));
 	}
 
+	bool is_utf16 = is_type_string16(type) || is_type_cstring16(type);
+
 	// LLVM uses a null data pointer for an empty string/string16/slice.
 	// A rodata pointer makes delete("") a bad free.
 	if (str.len == 0 && !is_type_cstring(type) && !is_type_cstring16(type)) {
 		if (global == nullptr) {
-			String cstr_name = cg_generated_name(m, nullptr, "cstr");
-			global = tb_global_create(m->mod, cstr_name.len, cast(char const *)cstr_name.text, cg_debug_type(m, type), TB_LINKAGE_PRIVATE);
-			tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), global, type_size_of(type), type_align_of(type), 2);
+			global = cg_string_const_head(m, str, type, is_utf16);
 		}
 		void *ptr_slot = tb_global_add_region(m->mod, global, offset+0, build_context.ptr_size);
 		cg_write_uint_at_ptr(ptr_slot, 0, t_uintptr);
@@ -230,50 +305,11 @@ gb_internal TB_Global *cg_global_const_string(cgModule *m, String const &str, Ty
 		return global;
 	}
 
-	if (is_type_string16(type) || is_type_cstring16(type)) {
-		// NOTE(odin-tilde): mirrors the cg_const_value string16 path — backing
-		// bytes are UTF-16, then a reloc (cstring16) or reloc+len (string16).
-		TEMPORARY_ALLOCATOR_GUARD();
-		String16 s16 = string_to_string16(temporary_allocator(), str);
+	// NOTE(odin-tilde): UTF-16 strings are backed by UTF-16 bytes, then a
+	// reloc (cstring16) or reloc+len (string16), mirroring cg_const_value.
+	TB_Global *str_global = cg_string_const_data(m, str, is_utf16, cg_const_string_data_align(type));
 
-		String name = cg_generated_name(m, nullptr, "csb16");
-		TB_Global *str_global = tb_global_create(m->mod, name.len, cast(char const *)name.text, nullptr, TB_LINKAGE_PRIVATE);
-		i64 size = (s16.len+1)*2;
-		tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), str_global, size, 2, 1);
-		u8 *data = cast(u8 *)tb_global_add_region(m->mod, str_global, 0, size);
-		gb_memcopy(data, s16.text, s16.len*2);
-		data[s16.len*2+0] = 0;
-		data[s16.len*2+1] = 0;
-
-		if (is_type_cstring16(type)) {
-			if (global) {
-				tb_global_add_symbol_reloc(m->mod, global, offset+0, cast(TB_Symbol *)str_global);
-			}
-			return str_global;
-		}
-
-		if (global == nullptr) {
-			String cstr_name = cg_generated_name(m, nullptr, "cstr16");
-			global = tb_global_create(m->mod, cstr_name.len, cast(char const *)cstr_name.text, cg_debug_type(m, type), TB_LINKAGE_PRIVATE);
-			tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), global, type_size_of(type), type_align_of(type), 2);
-		}
-
-		tb_global_add_symbol_reloc(m->mod, global, offset+0, cast(TB_Symbol *)str_global);
-		void *len_ptr = tb_global_add_region(m->mod, global, offset+build_context.int_size, build_context.int_size);
-		cg_write_int_at_ptr(len_ptr, s16.len, t_int);
-
-		return global;
-	}
-
-	String name = cg_generated_name(m, nullptr, "csb");
-	TB_Global *str_global = tb_global_create(m->mod, name.len, cast(char const *)name.text, nullptr, TB_LINKAGE_PRIVATE);
-	i64 size = str.len+1;
-	tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), str_global, size, cg_const_string_data_align(type), 1);
-	u8 *data = cast(u8 *)tb_global_add_region(m->mod, str_global, 0, size);
-	gb_memcopy(data, str.text, str.len);
-	data[str.len] = 0;
-
-	if (is_type_cstring(type)) {
+	if (is_type_cstring(type) || is_type_cstring16(type)) {
 		if (global) {
 			tb_global_add_symbol_reloc(m->mod, global, offset+0, cast(TB_Symbol *)str_global);
 		}
@@ -281,14 +317,19 @@ gb_internal TB_Global *cg_global_const_string(cgModule *m, String const &str, Ty
 	}
 
 	if (global == nullptr) {
-		String cstr_name = cg_generated_name(m, nullptr, "cstr");
-		global = tb_global_create(m->mod, cstr_name.len, cast(char const *)cstr_name.text, cg_debug_type(m, type), TB_LINKAGE_PRIVATE);
-		tb_global_set_storage(m->mod, tb_module_get_rdata(m->mod), global, type_size_of(type), type_align_of(type), 2);
+		global = cg_string_const_head(m, str, type, is_utf16);
 	}
 
 	tb_global_add_symbol_reloc(m->mod, global, offset+0, cast(TB_Symbol *)str_global);
+	i64 len;
+	if (is_utf16) {
+		TEMPORARY_ALLOCATOR_GUARD();
+		len = string_to_string16(temporary_allocator(), str).len;
+	} else {
+		len = cg_const_string_elem_len(str, type);
+	}
 	void *len_ptr = tb_global_add_region(m->mod, global, offset+build_context.int_size, build_context.int_size);
-	cg_write_int_at_ptr(len_ptr, cg_const_string_elem_len(str, type), t_int);
+	cg_write_int_at_ptr(len_ptr, len, t_int);
 
 	return global;
 }

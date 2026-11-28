@@ -107,6 +107,7 @@ enum AstDelayQueueKind {
 
 struct AstFile {
 	i32          id;
+	i32          stable_id; // path-ordered rank assigned when parsing finishes (see parse_packages); for anything that reaches the output
 	u32          flags;
 	AstPackage * pkg;
 	Scope *      scope;

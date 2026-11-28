@@ -129,48 +129,6 @@ gb_internal void lb_add_foreign_library_path(lbModule *m, Entity *e) {
 	mutex_unlock(&m->gen->foreign_mutex);
 }
 
-gb_internal GB_COMPARE_PROC(foreign_library_cmp) {
-	int cmp = 0;
-	Entity *x = *(Entity **)a;
-	Entity *y = *(Entity **)b;
-	if (x == y) {
-		return 0;
-	}
-	GB_ASSERT(x->kind == Entity_LibraryName);
-	GB_ASSERT(y->kind == Entity_LibraryName);
-
-	cmp = i64_cmp(x->LibraryName.priority_index, y->LibraryName.priority_index);
-	if (cmp) {
-		return cmp;
-	}
-
-	if (x->pkg != y->pkg) {
-		isize order_x = x->pkg ? x->pkg->order : 0;
-		isize order_y = y->pkg ? y->pkg->order : 0;
-		cmp = isize_cmp(order_x, order_y);
-		if (cmp) {
-			return cmp;
-		}
-	}
-	if (x->file != y->file) {
-		String fullpath_x = x->file ? x->file->fullpath : (String{});
-		String fullpath_y = y->file ? y->file->fullpath : (String{});
-		String file_x = filename_from_path(fullpath_x);
-		String file_y = filename_from_path(fullpath_y);
-
-		cmp = string_compare(file_x, file_y);
-		if (cmp) {
-			return cmp;
-		}
-	}
-
-	cmp = u64_cmp(x->order_in_src, y->order_in_src);
-	if (cmp) {
-		return cmp;
-	}
-	return i32_cmp(x->token.pos.offset, y->token.pos.offset);
-}
-
 gb_internal void lb_set_entity_from_other_modules_linkage_correctly(lbModule *other_module, Entity *e, String const &name) {
 	if (other_module == nullptr) {
 		return;
@@ -3809,8 +3767,6 @@ gb_internal bool lb_generate_code(lbGenerator *gen) {
 			break;
 		}
 	}
-
-	array_sort(gen->foreign_libraries, foreign_library_cmp);
 
 	return true;
 }

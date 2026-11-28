@@ -524,11 +524,17 @@ gb_internal bool find_or_generate_polymorphic_procedure(CheckerContext *old_c, E
 			return false;
 		}
 
-		rw_mutex_shared_lock(&gen_procs->mutex); // @local-mutex
+		// NOTE(odin-tilde): exclusive from the second lookup until the new
+		// specialization is in the list. With only a shared lock here, two
+		// call sites checked at the same time could both miss in the lookup
+		// and both create an instance of the same type; which call site ended
+		// up on which copy, and how many copies the program carried
+		// (runtime@copy_slice-6 and -7), depended on thread timing.
+		rw_mutex_lock(&gen_procs->mutex); // @local-mutex
 		for (Entity *other : gen_procs->procs) {
 			Type *pt = base_type(other->type);
 			if (are_types_identical(pt, final_proc_type)) {
-				rw_mutex_shared_unlock(&gen_procs->mutex); // @local-mutex
+				rw_mutex_unlock(&gen_procs->mutex); // @local-mutex
 
 				if (poly_proc_data) {
 					poly_proc_data->gen_entity = other;
@@ -552,7 +558,6 @@ gb_internal bool find_or_generate_polymorphic_procedure(CheckerContext *old_c, E
 				return true;
 			}
 		}
-		rw_mutex_shared_unlock(&gen_procs->mutex); // @local-mutex
 	}
 
 
@@ -626,8 +631,8 @@ gb_internal bool find_or_generate_polymorphic_procedure(CheckerContext *old_c, E
 		}
 	}
 
-	rw_mutex_lock(&gen_procs->mutex); // @local-mutex
-		array_add(&gen_procs->procs, entity);
+	// (gen_procs->mutex is still held exclusively from the lookup above)
+	array_add(&gen_procs->procs, entity);
 	rw_mutex_unlock(&gen_procs->mutex); // @local-mutex
 
 	ProcInfo *proc_info = permanent_alloc_item<ProcInfo>();

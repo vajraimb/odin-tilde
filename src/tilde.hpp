@@ -293,6 +293,17 @@ struct cgModule {
 	StringMap<TB_Symbol *>   generated_globals_by_name; // mapci/mapi
 	StringMap<cgProcedure *> generated_procs_by_name;   // equal/hasher
 
+	// NOTE(odin-tilde): string constants, interned by content (see
+	// cg_string_const_data). Parallel codegen creates them, so a counter in
+	// the name would number them in worker order — and since the export
+	// layout orders same-ordinal globals by name, the same string landed at
+	// a different address on every build.
+	BlockingMutex string_const_mutex;
+	StringMap<TB_Global *> string_data;    // bytes, 8-bit  ("csb")
+	StringMap<TB_Global *> string_head;    // {ptr, len},  ("cstr")
+	StringMap<TB_Global *> string_data16;  // bytes, UTF-16 ("csb16")
+	StringMap<TB_Global *> string_head16;  // {ptr, len}   ("cstr16")
+
 	// NOTE(bill): no need to protect this with a mutex
 	PtrMap<uintptr, TB_SourceFile *> file_id_map; // Key: AstFile.id (i32 cast to uintptr)
 

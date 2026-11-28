@@ -569,7 +569,8 @@ gb_internal void cg_setup_type_info_data(cgModule *m) {
 			// type-string hash (same scheme as cg_typed_generated_name)
 			// so each instantiation gets a distinct private symbol.
 			char scl_prefix[40] = {};
-			gb_snprintf(scl_prefix, 39, "scl$ti$%ux%ux%u", cast(u32)pos.file_id, cast(u32)pos.line, cast(u32)pos.column);
+			// cg_file_stable_id rather than pos.file_id: the latter is thread-scheduling dependent
+			gb_snprintf(scl_prefix, 39, "scl$ti$%ux%ux%u", cast(u32)cg_file_stable_id(pos), cast(u32)pos.line, cast(u32)pos.column);
 			String scl_name_str = cg_typed_generated_name(scl_prefix, t);
 			char scl_name[64] = {};
 			gb_memmove(scl_name, scl_name_str.text, gb_min(scl_name_str.len, 63));
