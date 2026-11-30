@@ -127,6 +127,8 @@ gb_internal cgProcedure *cg_procedure_create(cgModule *m, Entity *entity, bool i
 	p->is_export      = entity->Procedure.is_export;
 	p->is_entry_point = false;
 	p->split_returns_index = -1;
+	p->inline_stack = nullptr;
+	p->inline_cost_used = 0;
 
 	if (p->is_foreign) {
 		cg_add_foreign_library_path(m, entity->Procedure.foreign_library);
@@ -1238,6 +1240,564 @@ gb_internal bool cg_try_build_force_inline_call(cgProcedure *p, Ast *expr, Entit
 	return true;
 }
 
+// ------------------------------------------------------------------
+// General inlining
+//
+// The LLVM backend gets small-proc inlining from its pipeline; TB has no
+// inliner, so every helper that is not a v1 shape stayed a real call
+// (core:simd.from_slice, per-row dequant helpers, ...) and CPU-bound code
+// ran 3-4x behind LLVM. This builds a callee body at the AST level inside
+// the caller's TB function: any control flow, several returns, defer,
+// named results and the Odin calling convention's `context`.
+//
+//   - the callee shape is checked and its body costed once per entity
+//     (cg_inline_body_cost); the cost is a weighted AST node count
+//   - `return` in the body goes to cg_build_inline_return (tilde_stmt.cpp)
+//   - a callee never appears twice in the frame chain (recursion); the
+//     nesting depth and the total cost inlined into one proc are bounded
+//
+// TILDE_INLINE_MAX_NODES=<n> overrides the cost threshold (0 disables);
+// #force_inline callees are not subject to the threshold.
+// ------------------------------------------------------------------
+
+enum : i32 {
+	cgInline_Unsupported  = -1,
+	cgInline_CostCap      = 1 << 24,
+	cgInline_HasLoop      = 1 << 25, // flag OR-ed into the cached cost
+	cgInline_CallCost     = 5,
+	cgInline_LoopWeight   = 4,
+	cgInline_UnrollWeight = 8,
+	cgInline_MaxDepth     = 3,
+	cgInline_ForceLimit   = 600,
+};
+
+gb_internal i32 cg_inline_scan_expr(Ast *e);
+gb_internal i32 cg_inline_scan_stmt(Ast *s);
+
+// costs sum; the has-a-loop flag (cgInline_HasLoop) is carried along
+gb_internal i32 cg_inline_add(i32 a, i32 b) {
+	if (a < 0 || b < 0) return cgInline_Unsupported;
+	i32 loop = (a | b) & cgInline_HasLoop;
+	a &= ~cgInline_HasLoop;
+	b &= ~cgInline_HasLoop;
+	i32 c = a + b;
+	return loop | (c > cgInline_CostCap ? cgInline_CostCap : c);
+}
+
+gb_internal i32 cg_inline_scan_list(Slice<Ast *> const &list) {
+	i32 cost = 0;
+	for (Ast *a : list) {
+		cost = cg_inline_add(cost, cg_inline_scan_expr(a));
+	}
+	return cost;
+}
+
+gb_internal i32 cg_inline_scan_array(Array<Ast *> const &list) {
+	i32 cost = 0;
+	for (Ast *a : list) {
+		cost = cg_inline_add(cost, cg_inline_scan_expr(a));
+	}
+	return cost;
+}
+
+gb_internal i32 cg_inline_scan_stmts(Slice<Ast *> const &list) {
+	i32 cost = 0;
+	for (Ast *s : list) {
+		cost = cg_inline_add(cost, cg_inline_scan_stmt(s));
+	}
+	return cost;
+}
+
+// a loop body is emitted once per iteration
+gb_internal i32 cg_inline_loop_body(Ast *s, i32 weight) {
+	i32 cost = cg_inline_scan_stmt(s);
+	if (cost < 0) return cost;
+	i32 loop = cost & cgInline_HasLoop;
+	cost &= ~cgInline_HasLoop;
+	if (cost > cgInline_CostCap / weight) cost = cgInline_CostCap;
+	else cost *= weight;
+	return loop | cost;
+}
+
+gb_internal i32 cg_inline_scan_expr(Ast *e) {
+	if (e == nullptr) return 0;
+	switch (e->kind) {
+	case Ast_Ident: case Ast_Implicit: case Ast_Uninit: case Ast_BasicLit: case Ast_BasicDirective:
+	case Ast_ImplicitSelectorExpr: case Ast_Label: case Ast_BadExpr: case Ast_BadStmt: case Ast_BadDecl:
+		return 1;
+
+	// a proc literal's nested procedure is created when its body is built
+	// (cg_build_nested_proc) and an inlined body is built once per call site
+	case Ast_ProcLit: case Ast_ProcGroup: case Ast_InlineAsmExpr: case Ast_ForeignBlockDecl:
+		return cgInline_Unsupported;
+
+	case_ast_node(x, Ellipsis, e);          return cg_inline_add(1, cg_inline_scan_expr(x->expr)); case_end;
+	case_ast_node(x, CompoundLit, e);       return cg_inline_add(1 + cg_inline_scan_expr(x->type) + cg_inline_scan_expr(x->tag), cg_inline_scan_list(x->elems)); case_end;
+	case_ast_node(x, TagExpr, e);           return cg_inline_add(1, cg_inline_scan_expr(x->expr)); case_end;
+	case_ast_node(x, UnaryExpr, e);         return cg_inline_add(2, cg_inline_scan_expr(x->expr)); case_end;
+	case_ast_node(x, BinaryExpr, e);        return cg_inline_add(2 + cg_inline_scan_expr(x->left), cg_inline_scan_expr(x->right)); case_end;
+	case_ast_node(x, ParenExpr, e);         return cg_inline_add(1, cg_inline_scan_expr(x->expr)); case_end;
+	case_ast_node(x, SelectorExpr, e);      return cg_inline_add(1 + cg_inline_scan_expr(x->expr), cg_inline_scan_expr(x->selector)); case_end;
+	case_ast_node(x, SelectorCallExpr, e);  return cg_inline_add(1 + cg_inline_scan_expr(x->expr), cg_inline_scan_expr(x->call)); case_end;
+	case_ast_node(x, IndexExpr, e);         return cg_inline_add(2 + cg_inline_scan_expr(x->expr), cg_inline_scan_expr(x->index)); case_end;
+	case_ast_node(x, DerefExpr, e);         return cg_inline_add(2, cg_inline_scan_expr(x->expr)); case_end;
+	case_ast_node(x, SliceExpr, e);         return cg_inline_add(2 + cg_inline_scan_expr(x->expr) + cg_inline_scan_expr(x->low), cg_inline_scan_expr(x->high)); case_end;
+	case_ast_node(x, CallExpr, e);          return cg_inline_add(cgInline_CallCost + cg_inline_scan_expr(x->proc), cg_inline_scan_list(x->args)); case_end;
+	case_ast_node(x, FieldValue, e);        return cg_inline_add(cg_inline_scan_expr(x->field), cg_inline_scan_expr(x->value)); case_end;
+	case_ast_node(x, EnumFieldValue, e);    return cg_inline_scan_expr(x->value); case_end;
+	case_ast_node(x, TernaryIfExpr, e);     return cg_inline_add(1 + cg_inline_scan_expr(x->x) + cg_inline_scan_expr(x->cond), cg_inline_scan_expr(x->y)); case_end;
+	case_ast_node(x, TernaryWhenExpr, e);   return cg_inline_add(1 + cg_inline_scan_expr(x->x) + cg_inline_scan_expr(x->cond), cg_inline_scan_expr(x->y)); case_end;
+	case_ast_node(x, OrElseExpr, e);        return cg_inline_add(2 + cg_inline_scan_expr(x->x), cg_inline_scan_expr(x->y)); case_end;
+	case_ast_node(x, OrReturnExpr, e);      return cg_inline_add(2, cg_inline_scan_expr(x->expr)); case_end;
+	case_ast_node(x, OrBranchExpr, e);      return cg_inline_add(2, cg_inline_scan_expr(x->expr)); case_end;
+	case_ast_node(x, TypeAssertion, e);     return cg_inline_add(2 + cg_inline_scan_expr(x->expr), cg_inline_scan_expr(x->type)); case_end;
+	case_ast_node(x, TypeCast, e);          return cg_inline_add(1 + cg_inline_scan_expr(x->type), cg_inline_scan_expr(x->expr)); case_end;
+	case_ast_node(x, AutoCast, e);          return cg_inline_add(1, cg_inline_scan_expr(x->expr)); case_end;
+	case_ast_node(x, MatrixIndexExpr, e);   return cg_inline_add(2 + cg_inline_scan_expr(x->expr) + cg_inline_scan_expr(x->row_index), cg_inline_scan_expr(x->column_index)); case_end;
+
+	// type expressions (compound literal and cast types, typeid, ...)
+	case_ast_node(x, TypeidType, e);        return cg_inline_add(1, cg_inline_scan_expr(x->specialization)); case_end;
+	case_ast_node(x, HelperType, e);        return cg_inline_add(1, cg_inline_scan_expr(x->type)); case_end;
+	case_ast_node(x, DistinctType, e);      return cg_inline_add(1, cg_inline_scan_expr(x->type)); case_end;
+	case_ast_node(x, PolyType, e);          return cg_inline_add(1 + cg_inline_scan_expr(x->type), cg_inline_scan_expr(x->specialization)); case_end;
+	case_ast_node(x, ProcType, e);          return cg_inline_add(1 + cg_inline_scan_expr(x->params), cg_inline_scan_expr(x->results)); case_end;
+	case_ast_node(x, PointerType, e);       return cg_inline_add(1 + cg_inline_scan_expr(x->type), cg_inline_scan_expr(x->tag)); case_end;
+	case_ast_node(x, RelativeType, e);      return cg_inline_add(1 + cg_inline_scan_expr(x->type), cg_inline_scan_expr(x->tag)); case_end;
+	case_ast_node(x, MultiPointerType, e);  return cg_inline_add(1, cg_inline_scan_expr(x->type)); case_end;
+	case_ast_node(x, ArrayType, e);         return cg_inline_add(1 + cg_inline_scan_expr(x->count) + cg_inline_scan_expr(x->elem), cg_inline_scan_expr(x->tag)); case_end;
+	case_ast_node(x, DynamicArrayType, e);  return cg_inline_add(1 + cg_inline_scan_expr(x->elem), cg_inline_scan_expr(x->tag)); case_end;
+	case_ast_node(x, FixedCapacityDynamicArrayType, e); return cg_inline_add(1 + cg_inline_scan_expr(x->capacity) + cg_inline_scan_expr(x->elem), cg_inline_scan_expr(x->tag)); case_end;
+	case_ast_node(x, StructType, e);        return cg_inline_add(1 + cg_inline_scan_list(x->fields) + cg_inline_scan_expr(x->polymorphic_params) + cg_inline_scan_expr(x->align) + cg_inline_scan_expr(x->min_field_align) + cg_inline_scan_expr(x->max_field_align), cg_inline_scan_list(x->where_clauses)); case_end;
+	case_ast_node(x, UnionType, e);         return cg_inline_add(1 + cg_inline_scan_list(x->variants) + cg_inline_scan_expr(x->polymorphic_params) + cg_inline_scan_expr(x->align), cg_inline_scan_list(x->where_clauses)); case_end;
+	case_ast_node(x, EnumType, e);          return cg_inline_add(1 + cg_inline_scan_expr(x->base_type), cg_inline_scan_list(x->fields)); case_end;
+	case_ast_node(x, BitSetType, e);        return cg_inline_add(1 + cg_inline_scan_expr(x->elem), cg_inline_scan_expr(x->underlying)); case_end;
+	case_ast_node(x, BitFieldType, e);      return cg_inline_add(1 + cg_inline_scan_expr(x->backing_type), cg_inline_scan_list(x->fields)); case_end;
+	case_ast_node(x, MapType, e);           return cg_inline_add(1 + cg_inline_scan_expr(x->count) + cg_inline_scan_expr(x->key), cg_inline_scan_expr(x->value)); case_end;
+	case_ast_node(x, MatrixType, e);        return cg_inline_add(1 + cg_inline_scan_expr(x->row_count) + cg_inline_scan_expr(x->column_count), cg_inline_scan_expr(x->elem)); case_end;
+	case_ast_node(x, Field, e);             return cg_inline_add(cg_inline_scan_list(x->names) + cg_inline_scan_expr(x->type), cg_inline_scan_expr(x->default_value)); case_end;
+	case_ast_node(x, BitFieldField, e);     return cg_inline_add(cg_inline_scan_expr(x->name) + cg_inline_scan_expr(x->type), cg_inline_scan_expr(x->bit_size)); case_end;
+	case_ast_node(x, FieldList, e);         return cg_inline_scan_list(x->list); case_end;
+	case_ast_node(x, Attribute, e);         return cg_inline_scan_list(x->elems); case_end;
+
+	default:
+		return cg_inline_scan_stmt(e);
+	}
+}
+
+gb_internal i32 cg_inline_scan_stmt(Ast *s) {
+	if (s == nullptr) return 0;
+	switch (s->kind) {
+	case_ast_node(x, ExprStmt, s);       return cg_inline_scan_expr(x->expr); case_end;
+	case_ast_node(x, AssignStmt, s);     return cg_inline_add(1 + cg_inline_scan_list(x->lhs), cg_inline_scan_list(x->rhs)); case_end;
+	case_ast_node(x, BlockStmt, s);      return cg_inline_add(1, cg_inline_scan_stmts(x->stmts)); case_end;
+	case_ast_node(x, IfStmt, s);         return cg_inline_add(1 + cg_inline_scan_stmt(x->init) + cg_inline_scan_expr(x->cond) + cg_inline_scan_stmt(x->body), cg_inline_scan_stmt(x->else_stmt)); case_end;
+	case_ast_node(x, WhenStmt, s);       return cg_inline_add(cg_inline_scan_expr(x->cond) + cg_inline_scan_stmt(x->body), cg_inline_scan_stmt(x->else_stmt)); case_end;
+	case_ast_node(x, ReturnStmt, s);     return cg_inline_add(1, cg_inline_scan_list(x->results)); case_end;
+	case_ast_node(x, ForStmt, s);        return cg_inline_add(cgInline_HasLoop + 2 + cg_inline_scan_stmt(x->init) + cg_inline_scan_expr(x->cond) + cg_inline_scan_stmt(x->post), cg_inline_loop_body(x->body, cgInline_LoopWeight)); case_end;
+	case_ast_node(x, RangeStmt, s);      return cg_inline_add(cgInline_HasLoop + 2 + cg_inline_scan_stmt(x->init) + cg_inline_scan_list(x->vals) + cg_inline_scan_expr(x->expr), cg_inline_loop_body(x->body, cgInline_LoopWeight)); case_end;
+	case_ast_node(x, UnrollRangeStmt, s); return cg_inline_add(2 + cg_inline_scan_stmt(x->init) + cg_inline_scan_list(x->args) + cg_inline_scan_expr(x->val0) + cg_inline_scan_expr(x->val1) + cg_inline_scan_expr(x->expr), cg_inline_loop_body(x->body, cgInline_UnrollWeight)); case_end;
+	case_ast_node(x, CaseClause, s);     return cg_inline_add(1 + cg_inline_scan_list(x->list), cg_inline_scan_stmts(x->stmts)); case_end;
+	case_ast_node(x, SwitchStmt, s);     return cg_inline_add(2 + cg_inline_scan_stmt(x->init) + cg_inline_scan_expr(x->tag), cg_inline_loop_body(x->body, cgInline_LoopWeight)); case_end;
+	case_ast_node(x, TypeSwitchStmt, s); return cg_inline_add(2 + cg_inline_scan_expr(x->tag), cg_inline_loop_body(x->body, cgInline_LoopWeight)); case_end;
+	case_ast_node(x, DeferStmt, s);      return cg_inline_add(2, cg_inline_scan_stmt(x->stmt)); case_end;
+	case_ast_node(x, ValueDecl, s);      return cg_inline_add(1 + cg_inline_scan_expr(x->type) + cg_inline_scan_list(x->values), cg_inline_scan_array(x->attributes)); case_end;
+	case Ast_EmptyStmt: case Ast_BadStmt: case Ast_Label: case Ast_UsingStmt: case Ast_BranchStmt:
+		return 1;
+	}
+	return cgInline_Unsupported;
+}
+
+// TILDE_INLINE_SKIP=<substr,substr...>: callees whose name contains one of
+// the entries are never inlined (debugging/bisection aid).
+// TILDE_INLINE_INTO=<substr>: only the procedures whose link name contains
+// the entry receive inlined bodies (same aid, caller side).
+gb_internal bool cg_inline_into_allowed(cgProcedure *p) {
+	static char const *const into = getenv("TILDE_INLINE_INTO");
+	if (into == nullptr) return true;
+	char namebuf[1024];
+	isize n = gb_min(p->name.len, cast(isize)gb_size_of(namebuf) - 1);
+	gb_memmove(namebuf, p->name.text, n);
+	namebuf[n] = 0;
+	for (char const *q = into; *q != 0;) {
+		char const *e = strchr(q, ',');
+		isize len = e ? e - q : strlen(q);
+		char entrybuf[256];
+		if (len > 0 && len < cast(isize)gb_size_of(entrybuf)) {
+			gb_memmove(entrybuf, q, len);
+			entrybuf[len] = 0;
+			if (strstr(namebuf, entrybuf) != nullptr) return true;
+		}
+		q = e ? e + 1 : q + len;
+	}
+	return false;
+}
+
+gb_internal bool cg_inline_skipped(Entity *proc_entity) {
+	static char const *const skip = getenv("TILDE_INLINE_SKIP");
+	if (skip == nullptr || proc_entity->token.string.len == 0) return false;
+	char namebuf[256];
+	isize n = gb_min(cast(isize)proc_entity->token.string.len, cast(isize)gb_size_of(namebuf));
+	gb_memmove(namebuf, proc_entity->token.string.text, n);
+	namebuf[n] = 0;
+	for (char const *p = skip; *p != 0;) {
+		char const *q = strchr(p, ',');
+		isize len = q ? q - p : strlen(p);
+		char entrybuf[256];
+		if (len > 0 && len < cast(isize)gb_size_of(entrybuf)) {
+			gb_memmove(entrybuf, p, len);
+			entrybuf[len] = 0;
+			bool hit;
+			if (entrybuf[len-1] == '$') { // trailing $: exact name
+				entrybuf[len-1] = 0;
+				hit = strcmp(namebuf, entrybuf) == 0;
+			} else {
+				hit = strstr(namebuf, entrybuf) != nullptr;
+			}
+			if (hit) return true;
+		}
+		p = q ? q + 1 : p + len;
+	}
+	return false;
+}
+
+// the shape checks and the body cost of a candidate; cached per entity
+// (bodies are read-only here, several procedures are built at once)
+static BlockingMutex cg_inline_cache_mutex = {};
+static bool cg_inline_cache_inited = false;
+static PtrMap<Entity *, i32> cg_inline_cache = {};
+
+gb_internal i32 cg_inline_scan_callee(Entity *proc_entity) {
+	if (cg_inline_skipped(proc_entity)) return cgInline_Unsupported;
+	if (proc_entity->kind != Entity_Procedure) return cgInline_Unsupported;
+	if (proc_entity->Procedure.is_foreign) return cgInline_Unsupported;
+	if (proc_entity->Procedure.is_objc_impl_or_import) return cgInline_Unsupported;
+	if ((proc_entity->flags & EntityFlag_ProcBodyChecked) == 0) return cgInline_Unsupported;
+	// its deferred procedure is registered next to the real call (below)
+	if (entity_has_deferred_procedure(proc_entity)) return cgInline_Unsupported;
+
+	DeclInfo *decl = decl_info_of_entity(proc_entity);
+	if (decl == nullptr || decl->proc_lit == nullptr) return cgInline_Unsupported;
+	ast_node(pl, ProcLit, decl->proc_lit);
+	if (pl->inlining == ProcInlining_no_inline) return cgInline_Unsupported;
+	if (pl->body == nullptr || pl->body->kind != Ast_BlockStmt) return cgInline_Unsupported;
+
+	Type *pt = base_type(proc_entity->type);
+	GB_ASSERT(pt->kind == Type_Proc);
+	if (pt->Proc.calling_convention != ProcCC_Odin && pt->Proc.calling_convention != ProcCC_Contextless) return cgInline_Unsupported;
+	if (pt->Proc.variadic || pt->Proc.c_vararg) return cgInline_Unsupported;
+	if (pt->Proc.params) for (Entity *e : pt->Proc.params->Tuple.variables) {
+		if (e->kind != Entity_Variable && e->kind != Entity_TypeName && e->kind != Entity_Constant) return cgInline_Unsupported;
+	}
+	if (pt->Proc.results) for (Entity *e : pt->Proc.results->Tuple.variables) {
+		if (e->kind != Entity_Variable) return cgInline_Unsupported;
+	}
+
+	return cg_inline_add(1, cg_inline_scan_stmts(pl->body->BlockStmt.stmts));
+}
+
+// cgInline_Unsupported, else the body's cost | cgInline_HasLoop when it
+// contains a loop (only a loop can keep control from reaching the end)
+gb_internal i32 cg_inline_body_cost(Entity *proc_entity) {
+	mutex_lock(&cg_inline_cache_mutex);
+	if (!cg_inline_cache_inited) {
+		map_init(&cg_inline_cache, 1 << 12);
+		cg_inline_cache_inited = true;
+	}
+	i32 *found = map_get(&cg_inline_cache, proc_entity);
+	i32 cost;
+	if (found != nullptr) {
+		cost = *found;
+	} else {
+		cost = cg_inline_scan_callee(proc_entity);
+		map_set(&cg_inline_cache, proc_entity, cost);
+	}
+	mutex_unlock(&cg_inline_cache_mutex);
+	return cost;
+}
+
+// cost a callee may have at depth 0, by optimization level; -o:none asks for
+// none. TILDE_INLINE_MAX_NODES=<n> overrides it, an explicit 0 switches the
+// general inliner off entirely (#force_inline included) for A/B runs.
+//
+// OFF by default until the inliner stops tripping backend bugs (see the
+// top of PROGRESS.md: with TILDE_INLINE_MAX_NODES=600 ten tests/core
+// packages still do not finish compiling inside 400s and math/big is
+// miscompiled); the values below are the intended ones,
+// TILDE_INLINE_MAX_NODES=600 turns the -o:speed setting on by hand.
+gb_internal i32 cg_inline_threshold(void) {
+	static i32 const threshold = [] {
+		char const *env = getenv("TILDE_INLINE_MAX_NODES");
+		if (env != nullptr) return atoi(env) == 0 ? -1 : atoi(env);
+		if (true) return -1;
+		switch (build_context.optimization_level) {
+		case -1: return 0;    // -o:none
+		case 0:  return 80;   // -o:minimal (the default)
+		case 1:  return 150;  // -o:size
+		default: return 600;  // -o:speed
+		}
+	}();
+	return threshold;
+}
+
+gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *proc_entity, cgValue *out) {
+	ast_node(ce, CallExpr, expr);
+
+	if (proc_entity == nullptr || proc_entity->kind != Entity_Procedure) return false;
+	if (!cg_inline_into_allowed(p)) return false;
+	if (ce->ellipsis.pos.line != 0) return false;
+	if (ce->split_args == nullptr || ce->split_args->named.count != 0) return false;
+	if (p->func == nullptr || cg_tb_dead(p->func)) return false;
+
+	DeclInfo *decl = decl_info_of_entity(proc_entity);
+	if (decl == nullptr || decl->proc_lit == nullptr) return false;
+	ast_node(pl, ProcLit, decl->proc_lit);
+	// #force_inline / #force_no_inline on the call site count too
+	if (ce->inlining == ProcInlining_no_inline) return false;
+	bool force = pl->inlining == ProcInlining_inline || ce->inlining == ProcInlining_inline;
+
+	i32 cached = cg_inline_body_cost(proc_entity);
+	if (cached < 0) return false;
+	i32 cost = cached & ~cgInline_HasLoop;
+	bool has_loop = (cached & cgInline_HasLoop) != 0;
+
+	isize depth = 0;
+	// the procedure being built is the bottom of the chain (the outermost
+	// frame's caller — p->entity itself is swapped inside frames): its own
+	// body may not be spliced into itself (the frame would rebind its
+	// parameter entities, and the rest of the body would read those). One
+	// level of mutual recursion hides it from the frame walk alone:
+	// karatsuba -> internal_int_mul -> karatsuba.
+	Entity *top_entity = p->entity;
+	for (cgInlineFrame *f = p->inline_stack; f != nullptr; f = f->prev) {
+		if (f->entity == proc_entity) return false;
+		depth += 1;
+		top_entity = f->outer_entity;
+	}
+	if (proc_entity == top_entity) return false;
+	if (depth >= cgInline_MaxDepth) return false;
+
+	i32 threshold = cg_inline_threshold();
+	if (threshold < 0) return false;
+	// deeper levels and fuller callers take progressively less
+	i32 limit = force ? gb_max(threshold * 4, cgInline_ForceLimit) : threshold;
+	if (limit <= 0 || cost > limit / (1 + depth)) return false;
+	if (p->inline_cost_used + cost > gb_max(limit * 24, 4000)) return false;
+
+	Type *callee_type = proc_entity->type;
+	GB_ASSERT(base_type(callee_type)->kind == Type_Proc);
+	TypeProc *pt = &base_type(callee_type)->Proc;
+	Ast *body = pl->body;
+	ast_node(bs, BlockStmt, body);
+
+	Slice<Entity *> params  = pt->params  ? pt->params->Tuple.variables  : Slice<Entity *>{};
+	Slice<Entity *> results = pt->results ? pt->results->Tuple.variables : Slice<Entity *>{};
+	isize positional = ce->split_args->positional.count;
+	if (positional > params.count) return false;
+
+	// everything that can reject happens before a single node is emitted
+	for_array(i, params) {
+		Entity *e = params[i];
+		if (e->kind != Entity_Variable) continue;
+		if (i >= positional && e->Variable.param_value.kind == ParameterValue_Invalid) return false;
+	}
+	for_array(i, ce->split_args->positional) {
+		Ast *arg = ce->split_args->positional[i];
+		if (arg == nullptr || arg->kind == Ast_Ellipsis || arg->kind == Ast_FieldValue) return false;
+		Type *at = type_of_expr(arg);
+		if (at != nullptr && is_type_tuple(at)) return false;
+	}
+
+	TEMPORARY_ALLOCATOR_GUARD();
+
+	if (getenv("TILDE_INLINE_DEBUG")) {
+		gb_printf_err("[tilde-inline] %.*s (cost %d, depth %td) into %.*s\n",
+		              LIT(proc_entity->token.string), cost, depth, LIT(p->name));
+	}
+
+	TB_Node *exit = cg_control_region(p, "inline_exit");
+	if (has_loop) {
+		// the body may never reach its end (a loop without exit): an
+		// always-true branch keeps the merge label — and with it the
+		// builder — alive, so the caller's expression can be finished.
+		// The body must be the TAKEN side: TB folds a constant branch by
+		// replacing the untaken side with its dead node, and a merge phi
+		// whose inputs come from dead blocks trips mem2reg.
+		TB_Node *entry = cg_control_region(p, "inline_body");
+		TB_Node *zero = tb_inst_uint(p->func, TB_TYPE_I8, 0);
+		cg_emit_if(p, cg_value(tb_inst_cmp_eq(p->func, zero, zero), t_bool), entry, exit);
+		tb_inst_set_control(p->func, entry);
+	}
+
+	cgInlineFrame frame = {};
+	frame.prev       = p->inline_stack;
+	frame.entity     = proc_entity;
+	frame.exit       = exit;
+	frame.results    = slice_make<cgAddr>(temporary_allocator(), results.count);
+	for_array(i, frame.results) frame.results[i] = {};
+	frame.base_defer_count    = p->defer_stack.count;
+	frame.base_branch_count   = p->branch_regions.count;
+	frame.saved_type          = p->type;
+	frame.saved_proto         = p->proto;
+	frame.saved_split_returns_index = p->split_returns_index;
+	frame.saved_return_by_ptr = p->return_by_ptr;
+	isize base_control_count  = p->control_regions.count;
+	Entity *saved_entity      = p->entity;
+	frame.outer_entity        = saved_entity;
+
+	// the arguments are the caller's: they are evaluated before the frame
+	// swaps p->type (an `or_return` inside an argument returns from the
+	// caller, and a default's #caller_location names the caller)
+	TokenPos call_pos = ast_token(ce->proc).pos;
+	auto arg_values = array_make<cgValue>(temporary_allocator(), params.count);
+	for_array(i, params) {
+		Entity *e = params[i];
+		if (e->kind != Entity_Variable) continue;
+
+		cgValue a = {};
+		if (i < positional) {
+			a = cg_build_expr(p, ce->split_args->positional[i]);
+			a = cg_emit_conv(p, a, e->type);
+		} else {
+			a = cg_handle_param_value(p, e->type, e->Variable.param_value, call_pos);
+		}
+		arg_values[i] = cg_flatten_value(p, a);
+	}
+
+	// the callee's `context`: an Odin-CC callee gets the caller's current
+	// one (scope_index -1 and uses 1 make its first store copy it, as the
+	// implicit parameter does); a contextless callee starts without one
+	cgAddr ctx = {};
+	if (pt->calling_convention == ProcCC_Odin) {
+		ctx = cg_find_or_generate_context_ptr(p);
+		ctx.kind = cgAddr_Context;
+	}
+	frame.base_context_count = p->context_stack.count;
+	cgContextData *cd = array_add_and_get(&p->context_stack);
+	cd->ctx = ctx;
+	cd->scope_index = -1;
+	cd->uses = 1;
+
+	p->inline_stack = &frame;
+	p->type  = callee_type;
+	p->proto = cg_procedure_type_as_prototype(p->module, callee_type);
+	p->split_returns_index = -1;
+	p->return_by_ptr = false;
+
+	for_array(i, decl->labels) {
+		BlockLabel bl = decl->labels[i];
+		cgBranchRegions bb = {bl.label, nullptr, nullptr};
+		array_add(&p->branch_regions, bb);
+	}
+
+	// what the frame rebinds, to put back when it is done
+	struct cgInlineBinding { Entity *entity; bool had; cgAddr old; };
+	auto bindings = array_make<cgInlineBinding>(temporary_allocator(), 0, params.count + results.count);
+	auto bind = [p, &bindings](Entity *e) {
+		cgInlineBinding b = {e, false, {}};
+		if (cgAddr *found = map_get(&p->variable_map, e)) {
+			b.had = true;
+			b.old = *found;
+		}
+		array_add(&bindings, b);
+	};
+
+	// a missing parameter's default is the caller's, at the call site, like
+	// cg_build_call_expr_internal does it (#caller_location above all)
+	bool is_odin_like_cc = is_calling_convention_odin(pt->calling_convention);
+	for_array(i, params) {
+		Entity *e = params[i];
+		if (e->kind != Entity_Variable) continue;
+
+		cgValue a = arg_values[i];
+
+		TB_DebugType *dbg = cg_debug_type(p->module, e->type);
+		TB_PassingRule rule = tb_get_passing_rule_from_dbg(p->module->mod, dbg, false);
+		bool indirect = rule == TB_PASSING_INDIRECT;
+		if (indirect && !is_odin_like_cc && cg_sysv_abi_active() && cg_sysv_needs_split(e->type, true)) {
+			indirect = false;
+		}
+
+		bind(e);
+		if (indirect) {
+			// by-reference aggregate, as cg_procedure_begin receives it: a
+			// body that never writes it reads the caller's memory through
+			// the incoming pointer, anything else gets a copy
+			cgValue arg_ptr = cg_address_from_load_or_generate_local(p, a);
+			if (!cg_indirect_param_written(body, e)) {
+				map_set(&p->variable_map, e, cg_addr(cg_value(arg_ptr.node, alloc_type_pointer(e->type))));
+			} else {
+				cgAddr addr = cg_add_local(p, e->type, e, false);
+				isize size = type_size_of(e->type);
+				if (size > 0) {
+					tb_inst_memcpy(p->func, addr.addr.node, arg_ptr.node,
+					               tb_inst_uint(p->func, TB_TYPE_INT, cast(u64)size), cast(TB_CharUnits)type_align_of(e->type));
+				}
+			}
+		} else {
+			cgAddr addr = cg_add_local(p, e->type, e, false);
+			cg_addr_store(p, addr, a);
+		}
+	}
+
+	p->entity = proc_entity; // the body (and result defaults) are the callee's
+
+	// named results start zeroed (or at their default), like the prologue;
+	// the frame's result slots are separate temporaries (see
+	// cg_build_inline_return) and are zeroed too, like the split-return
+	// temporaries of a real call: mem2reg gives a local that no path has
+	// stored yet a phi with all-poison inputs at every merge it crosses, and
+	// for slots that are only written when the body returns those phis were
+	// built, folded and rebuilt every round (fmt@fmt_arg never settled).
+	for_array(i, results) {
+		Entity *e = results[i];
+		bind(e);
+		cgAddr var = cg_add_local(p, e->type, e, pt->has_named_results);
+		if (e->Variable.param_value.kind != ParameterValue_Invalid) {
+			cgValue c = cg_handle_param_value(p, e->type, e->Variable.param_value, e->token.pos);
+			cg_addr_store(p, var, c);
+		}
+		// The slot is zero-initialized: a result the body never assigns on
+		// some path would otherwise be a never-defined local, and mem2reg
+		// rebuilt a phi for it every round (fmt@fmt_arg never settled).
+		frame.results[i] = cg_add_local(p, e->type, nullptr, true);
+	}
+
+	cg_scope_open(p, bs->scope);
+	cg_build_stmt_list(p, bs->stmts);
+	cg_scope_close(p, cgDeferExit_Default, nullptr);
+
+	cg_emit_goto(p, exit);
+	tb_inst_set_control(p->func, exit);
+
+	p->inline_stack = frame.prev;
+	p->type  = frame.saved_type;
+	p->proto = frame.saved_proto;
+	p->split_returns_index = frame.saved_split_returns_index;
+	p->return_by_ptr = frame.saved_return_by_ptr;
+	p->entity = saved_entity;
+	p->branch_regions.count = frame.base_branch_count;
+	p->control_regions.count = base_control_count;
+	p->defer_stack.count = frame.base_defer_count;
+	p->context_stack.count = frame.base_context_count;
+	p->inline_cost_used += cost;
+	for (cgInlineBinding const &b : bindings) {
+		if (b.had) { map_set(&p->variable_map, b.entity, b.old); }
+		else { map_remove(&p->variable_map, b.entity); }
+	}
+
+	*out = {};
+	if (results.count == 1) {
+		*out = cg_addr_load(p, frame.results[0]);
+	} else if (results.count > 1) {
+		auto values = slice_make<cgValue>(permanent_allocator(), results.count);
+		for_array(i, results) {
+			values[i] = cg_addr_load(p, frame.results[i]);
+		}
+		*out = cg_value_multi(values, pt->results);
+	}
+	return true;
+}
+
 gb_internal cgValue cg_build_call_expr(cgProcedure *p, Ast *expr) {
 	expr = unparen_expr(expr);
 	ast_node(ce, CallExpr, expr);
@@ -1744,6 +2304,9 @@ gb_internal cgValue cg_build_call_expr_internal(cgProcedure *p, Ast *expr) {
 	if (!is_objc_call) {
 		cgValue inlined = {};
 		if (cg_try_build_force_inline_call(p, expr, proc_entity, &inlined)) {
+			return inlined;
+		}
+		if (cg_try_build_inline_call(p, expr, proc_entity, &inlined)) {
 			return inlined;
 		}
 	}

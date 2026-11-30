@@ -177,6 +177,26 @@ struct cgControlRegion {
 	isize    scope_index;
 };
 
+// NOTE(odin-tilde): general inlining (cg_try_build_inline_call) builds a
+// callee body inside the caller's TB function. While that body is being
+// built, `p->inline_stack` holds its frame: a `return` in the body stores
+// the results into `results`, runs the body's defers and jumps to `exit`
+// (cg_build_inline_return) instead of emitting a ret.
+struct cgInlineFrame {
+	cgInlineFrame *prev;
+	Entity *       entity;                   // the inlined callee
+	Entity *       outer_entity;             // p->entity before the swap (the caller's at that depth)
+	TB_Node *      exit;                     // merge label reached when the body returns
+	Slice<cgAddr>  results;                  // one result slot per result value
+	isize          base_defer_count;         // p->defer_stack.count at the call site
+	isize          base_context_count;       // p->context_stack.count at the call site
+	isize          base_branch_count;        // p->branch_regions.count at the call site
+	Type *         saved_type;               // p->type & co are swapped to the callee's
+	TB_FunctionPrototype *saved_proto;
+	isize          saved_split_returns_index;
+	bool           saved_return_by_ptr;
+};
+
 struct cgProcedure {
 	u32 flags;
 	u16 state_flags;
@@ -234,6 +254,9 @@ struct cgProcedure {
 	// RA bail so the retry cannot re-enter the pathological optimization
 	// path (and a second bail aborts loudly instead of looping).
 	bool force_peeps_only;
+
+	cgInlineFrame *inline_stack; // non-null while an inlined callee body is built
+	isize          inline_cost_used; // summed body cost of everything inlined into this proc
 };
 
 
@@ -364,6 +387,8 @@ gb_internal void cg_setup_type_info_data(cgModule *m);
 gb_internal cgProcedure *cg_procedure_generate_anonymous(cgModule *m, Ast *expr, cgProcedure *parent);
 gb_internal void cg_procedure_generate(cgProcedure *p);
 gb_internal void cg_push_context_onto_stack_from_implicit_parameter(cgProcedure *p);
+gb_internal cgAddr cg_find_or_generate_context_ptr(cgProcedure *p);
+gb_internal bool cg_context_available(cgProcedure *p);
 
 gb_internal isize cg_global_const_calculate_region_count(ExactValue const &value, Type *type);
 gb_internal i64   cg_global_const_calculate_region_count_from_basic_type(Type *type);
@@ -432,6 +457,9 @@ gb_internal cgValue cg_flatten_value(cgProcedure *p, cgValue value);
 
 gb_internal void cg_build_stmt(cgProcedure *p, Ast *stmt);
 gb_internal void cg_build_stmt_list(cgProcedure *p, Slice<Ast *> const &stmts);
+gb_internal void cg_scope_open(cgProcedure *p, Scope *scope);
+gb_internal void cg_scope_close(cgProcedure *p, cgDeferExitKind kind, TB_Node *control_region);
+gb_internal void cg_build_inline_return(cgProcedure *p, Slice<cgValue> const &results);
 gb_internal void cg_build_when_stmt(cgProcedure *p, AstWhenStmt *ws);
 
 
@@ -440,6 +468,7 @@ gb_internal cgAddr  cg_build_addr(cgProcedure *p, Ast *expr);
 gb_internal cgValue cg_build_addr_ptr(cgProcedure *p, Ast *expr);
 gb_internal cgValue cg_build_cond(cgProcedure *p, Ast *cond, TB_Node *true_block, TB_Node *false_block);
 
+gb_internal bool    cg_addr_is_empty(cgAddr const &addr);
 gb_internal Type *  cg_addr_type(cgAddr const &addr);
 gb_internal cgValue cg_addr_load(cgProcedure *p, cgAddr addr);
 gb_internal void    cg_addr_store(cgProcedure *p, cgAddr addr, cgValue value);

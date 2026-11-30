@@ -1407,7 +1407,39 @@ gb_internal void cg_build_return_stmt_internal_single(cgProcedure *p, cgValue re
 }
 
 
+// NOTE(odin-tilde): `return` inside an inlined callee body — p->type is the
+// callee's here (the inline frame swapped it), the values are already
+// converted. They go to the frame's result slots, the body's defers run
+// innermost first (a real return runs all of the callee's defers too), and
+// control jumps to the frame's exit label. The defers stay on the stack:
+// another path out of the body still has to run them (the frame's exit
+// truncates the stack); the result slots are separate from the named result
+// variables, so a defer changing those cannot change what is returned.
+gb_internal void cg_build_inline_return(cgProcedure *p, Slice<cgValue> const &results) {
+	cgInlineFrame *f = p->inline_stack;
+	GB_ASSERT(f != nullptr);
+
+	for (isize i = 0; i < results.count && i < f->results.count; i++) {
+		cg_addr_store(p, f->results[i], results[i]);
+	}
+
+	for (isize i = p->defer_stack.count; i-- > f->base_defer_count;) {
+		cgDefer d = p->defer_stack[i]; // building a defer may grow the stack
+		cg_build_defer_stmt(p, d);
+	}
+
+	p->context_stack.count = f->base_context_count;
+
+	cg_emit_goto(p, f->exit);
+}
+
+
 gb_internal void cg_build_return_stmt_internal(cgProcedure *p, Slice<cgValue> const &results) {
+	if (p->inline_stack != nullptr) {
+		cg_build_inline_return(p, results);
+		return;
+	}
+
 	TypeTuple *tuple  = &p->type->Proc.results->Tuple;
 	isize return_count = p->type->Proc.result_count;
 
@@ -1578,6 +1610,11 @@ gb_internal void cg_build_return_stmt_internal(cgProcedure *p, Slice<cgValue> co
 gb_internal void cg_build_return_stmt(cgProcedure *p, Slice<Ast *> const &return_results) {
 	TypeTuple *tuple  = &p->type->Proc.results->Tuple;
 	isize return_count = p->type->Proc.result_count;
+
+	if (p->inline_stack != nullptr && return_count == 0) {
+		cg_build_inline_return(p, {});
+		return;
+	}
 
 	if (return_count == 0) {
 		// NOTE(odin-tilde): mirror lb — defers still run for bare `return`.

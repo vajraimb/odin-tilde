@@ -45,9 +45,23 @@ gb_internal cgContextData *cg_push_context_onto_stack(cgProcedure *p, cgAddr ctx
 	return cd;
 }
 
+// NOTE(odin-tilde): whether the current procedure — or inlined body — has a
+// `context` to hand to the runtime helpers. An inlined contextless callee
+// pushes an empty entry that only becomes a (zeroed) context once its body
+// needs one, exactly like the lazy local its own prologue would make.
+gb_internal bool cg_context_available(cgProcedure *p) {
+	return p->context_stack.count > 0 && !cg_addr_is_empty(p->context_stack[p->context_stack.count-1].ctx);
+}
+
 gb_internal cgAddr cg_find_or_generate_context_ptr(cgProcedure *p) {
 	if (p->context_stack.count > 0) {
-		return p->context_stack[p->context_stack.count-1].ctx;
+		cgContextData *top = &p->context_stack[p->context_stack.count-1];
+		if (cg_addr_is_empty(top->ctx)) {
+			cgAddr c = cg_add_local(p, t_context, nullptr, true);
+			c.kind = cgAddr_Context;
+			top->ctx = c;
+		}
+		return top->ctx;
 	}
 
 	Type *pt = base_type(p->type);
@@ -4595,7 +4609,7 @@ gb_internal cgValue cg_build_unary_and(cgProcedure *p, Ast *expr) {
 					}
 
 					char const *name = "type_assertion_check_contextless";
-					if (p->context_stack.count > 0) {
+					if (cg_context_available(p)) {
 						name = "type_assertion_check_with_context";
 					}
 					cg_emit_runtime_call(p, name, args);
@@ -4633,7 +4647,7 @@ gb_internal cgValue cg_build_unary_and(cgProcedure *p, Ast *expr) {
 					}
 
 					char const *name = "type_assertion_check_contextless";
-					if (p->context_stack.count > 0) {
+					if (cg_context_available(p)) {
 						name = "type_assertion_check_with_context";
 					}
 					cg_emit_runtime_call(p, name, args);
@@ -4739,7 +4753,7 @@ gb_internal cgValue cg_emit_cast_union(cgProcedure *p, cgValue value, Type *type
 			args[6] = cg_emit_conv(p, value_, t_rawptr);
 		}
 		char const *check2_name = "type_assertion_check2_contextless";
-		if (p->context_stack.count > 0) {
+		if (cg_context_available(p)) {
 			check2_name = "type_assertion_check2_with_context";
 		}
 		cg_emit_runtime_call(p, check2_name, args);
@@ -4814,7 +4828,7 @@ gb_internal cgValue cg_emit_cast_any(cgProcedure *p, cgValue value, Type *type, 
 			args[6] = cg_emit_struct_ev(p, value, 0);
 		}
 		char const *check2_name = "type_assertion_check2_contextless";
-		if (p->context_stack.count > 0) {
+		if (cg_context_available(p)) {
 			check2_name = "type_assertion_check2_with_context";
 		}
 		cg_emit_runtime_call(p, check2_name, args);
