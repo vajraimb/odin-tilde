@@ -1269,6 +1269,8 @@ enum : i32 {
 	cgInline_UnrollWeight = 8,
 	cgInline_MaxDepth     = 3,
 	cgInline_ForceLimit   = 600,
+	// hard cap on the caller's TB node count (see cg_try_build_inline_call)
+	cgInline_NodeCap      = 8192,
 };
 
 gb_internal i32 cg_inline_scan_expr(Ast *e);
@@ -1582,6 +1584,18 @@ gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *pro
 	i32 limit = force ? gb_max(threshold * 4, cgInline_ForceLimit) : threshold;
 	if (limit <= 0 || cost > limit / (1 + depth)) return false;
 	if (p->inline_cost_used + cost > gb_max(limit * 24, 4000)) return false;
+	// PATCH(odin-tilde, 2026-12-11): hard cap on the caller's IR size. The AST
+	// cost budget is a poor proxy for TB size once loop/switch bodies are
+	// inlined: past ~16k nodes the Rogers RA bails and the emitter produces
+	// relocations the linker rejects (encoding_cbor at
+	// TILDE_INLINE_MAX_NODES=600: r_symbolnum out of range). Stop inlining
+	// into an already-large caller; normal functions stay far below this.
+	static i32 const node_cap = [] {
+		char const *nc = getenv("TILDE_INLINE_NODE_CAP");
+		if (nc != nullptr && nc[0] != 0) return atoi(nc);
+		return (i32)cgInline_NodeCap;
+	}();
+	if (node_cap > 0 && tb_function_node_count(p->func) > node_cap) return false;
 
 	Type *callee_type = proc_entity->type;
 	GB_ASSERT(base_type(callee_type)->kind == Type_Proc);

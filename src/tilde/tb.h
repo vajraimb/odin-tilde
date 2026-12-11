@@ -857,6 +857,11 @@ TB_API const char* tb_symbol_get_name(TB_Symbol* s);
 TB_API void tb_function_set_prototype(TB_Function* f, TB_ModuleSectionHandle section, TB_FunctionPrototype* p);
 TB_API TB_FunctionPrototype* tb_function_get_prototype(TB_Function* f);
 
+// number of IR nodes allocated in the function so far (includes dead nodes
+// until compaction runs). PATCH(odin-tilde, 2026-12-11): lets the Odin inliner
+// cap the caller's IR size.
+TB_API size_t tb_function_node_count(TB_Function* f);
+
 TB_API const char* tb_node_get_name(TB_NodeTypeEnum n_type);
 
 ////////////////////////////////
