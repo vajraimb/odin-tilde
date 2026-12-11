@@ -155,6 +155,12 @@ struct cgDefer {
 	cgDeferKind kind;
 	isize       scope_index;
 	isize       context_stack_count;
+	// PATCH(odin-tilde, 2026-12-12): the context at registration. Resolving it
+	// again by stack index at execution is not safe: inlined frames push/pop
+	// entries above the count and can overwrite the slot a defer captured
+	// (math_big test_permutations_and_combinations: the deferred destroy got an
+	// uninitialized context local and mem_free jumped to garbage).
+	cgAddr      context;
 	TB_Node *   control_region;
 	union {
 		Ast *stmt;

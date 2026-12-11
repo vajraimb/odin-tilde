@@ -1135,6 +1135,7 @@ gb_internal void cg_add_defer_proc(cgProcedure *p, isize scope_index, cgValue de
 	d->kind = cgDefer_Proc;
 	d->scope_index = scope_index;
 	d->context_stack_count = p->context_stack.count;
+	d->context = p->context_stack.count > 0 ? cg_find_or_generate_context_ptr(p) : cgAddr{};
 	d->control_region = tb_inst_get_control(p->func);
 	GB_ASSERT(d->control_region != nullptr);
 	d->proc.deferred = deferred;
@@ -1161,6 +1162,16 @@ gb_internal void cg_build_defer_stmt(cgProcedure *p, cgDefer const &d) {
 	GB_ASSERT(prev_context_stack_count <= p->context_stack.capacity);
 	defer (p->context_stack.count = prev_context_stack_count);
 	p->context_stack.count = d.context_stack_count;
+	// PATCH(odin-tilde, 2026-12-12): restore the context captured at
+	// registration, not just the stack depth. Inlined frames push/pop entries
+	// above that depth and can overwrite the slot the defer captured, so
+	// re-resolving by index handed the deferred call another frame's (possibly
+	// uninitialized) context local.
+	if (p->context_stack.count > 0 && !cg_addr_is_empty(d.context)) {
+		cgContextData *top = &p->context_stack[p->context_stack.count - 1];
+		top->ctx = d.context;
+		top->ctx.kind = cgAddr_Context;
+	}
 
 	TB_Node *b = cg_control_region(p, "defer");
 	if (last_inst == nullptr) {
@@ -3707,6 +3718,7 @@ gb_internal void cg_build_stmt(cgProcedure *p, Ast *node) {
 		d->kind = cgDefer_Node;
 		d->scope_index = p->scope_index;
 		d->context_stack_count = p->context_stack.count;
+		d->context = p->context_stack.count > 0 ? cg_find_or_generate_context_ptr(p) : cgAddr{};
 		d->control_region = tb_inst_get_control(p->func);
 		GB_ASSERT(d->control_region != nullptr);
 		d->stmt = ds->stmt;
