@@ -1521,20 +1521,23 @@ gb_internal i32 cg_inline_body_cost(Entity *proc_entity) {
 // none. TILDE_INLINE_MAX_NODES=<n> overrides it, an explicit 0 switches the
 // general inliner off entirely (#force_inline included) for A/B runs.
 //
-// OFF by default until the inliner stops tripping backend bugs (see the
-// top of PROGRESS.md: with TILDE_INLINE_MAX_NODES=600 ten tests/core
-// packages still do not finish compiling inside 400s and math/big is
-// miscompiled); the values below are the intended ones,
-// TILDE_INLINE_MAX_NODES=600 turns the -o:speed setting on by hand.
+// PATCH(odin-tilde, 2026-12-13): -o:speed uses the inliner again — with the
+// node cap, the defer-context fix, the optimization_mode guard and the
+// dead-value DCE, cbor 24/24 and math/big 5/5 compile in ~11s at threshold
+// 600, the a64 probes are 47/47 and the tests/core sweep is 46/48 (only the
+// known filepath/testing failures).
+// -o:minimal/-o:size stay off for now: at threshold 80 the peephole pass
+// miscompiles the fully inlined regex_vm@create (57/68 regex tests crash with
+// a null thread stack; skipping any single inlined callee hides it). Enable
+// them once that peep bug is fixed.
 gb_internal i32 cg_inline_threshold(void) {
 	static i32 const threshold = [] {
 		char const *env = getenv("TILDE_INLINE_MAX_NODES");
 		if (env != nullptr) return atoi(env) == 0 ? -1 : atoi(env);
-		if (true) return -1;
 		switch (build_context.optimization_level) {
 		case -1: return 0;    // -o:none
-		case 0:  return 80;   // -o:minimal (the default)
-		case 1:  return 150;  // -o:size
+		case 0:  return 0;    // -o:minimal: off until the threshold-80 peep bug
+		case 1:  return 0;    // -o:size: same, untested at scale
 		default: return 600;  // -o:speed
 		}
 	}();
@@ -1553,6 +1556,12 @@ gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *pro
 	DeclInfo *decl = decl_info_of_entity(proc_entity);
 	if (decl == nullptr || decl->proc_lit == nullptr) return false;
 	ast_node(pl, ProcLit, decl->proc_lit);
+	// PATCH(odin-tilde, 2026-12-13): @(optimization_mode="none") procedures are
+	// the constant-time primitives (crypto/_subtle): the LLVM backend marks
+	// them optnone+noinline. Leave them alone here too — inlining u64_eq into
+	// the optimized P-256 double-scalar-multiply miscompiled ECDSA verify
+	// (test_core_crypto.test_ecdsa: valid signatures rejected).
+	if (proc_entity->Procedure.optimization_mode == ProcedureOptimizationMode_None) return false;
 	// #force_inline / #force_no_inline on the call site count too
 	if (ce->inlining == ProcInlining_no_inline) return false;
 	bool force = pl->inlining == ProcInlining_inline || ce->inlining == ProcInlining_inline;
