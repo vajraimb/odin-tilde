@@ -1526,18 +1526,17 @@ gb_internal i32 cg_inline_body_cost(Entity *proc_entity) {
 // dead-value DCE, cbor 24/24 and math/big 5/5 compile in ~11s at threshold
 // 600, the a64 probes are 47/47 and the tests/core sweep is 46/48 (only the
 // known filepath/testing failures).
-// -o:minimal/-o:size stay off for now: at threshold 80 the peephole pass
-// miscompiles the fully inlined regex_vm@create (57/68 regex tests crash with
-// a null thread stack; skipping any single inlined callee hides it). Enable
-// them once that peep bug is fixed.
+// The threshold-80 peep bug is fixed (Cuik: the short-circuit if-conversion
+// fold now refuses to remove the outer else edge when the inner edge it keeps
+// is already DEAD in the lattice), so -o:minimal/-o:size inline again.
 gb_internal i32 cg_inline_threshold(void) {
 	static i32 const threshold = [] {
 		char const *env = getenv("TILDE_INLINE_MAX_NODES");
 		if (env != nullptr) return atoi(env) == 0 ? -1 : atoi(env);
 		switch (build_context.optimization_level) {
 		case -1: return 0;    // -o:none
-		case 0:  return 0;    // -o:minimal: off until the threshold-80 peep bug
-		case 1:  return 0;    // -o:size: same, untested at scale
+		case 0:  return 80;   // -o:minimal
+		case 1:  return 150;  // -o:size
 		default: return 600;  // -o:speed
 		}
 	}();
