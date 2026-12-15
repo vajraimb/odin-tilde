@@ -109,8 +109,13 @@ init :: proc(t: ^Tokenizer, src: string, path: string, err: Error_Handler = defa
 
 	if !intrinsics.atomic_load(&_global_keyword_lut_initialized) {
 		_global_keyword_spin_lock()
-		ok := keyword_lut_init(&global_keyword_lut)
-		intrinsics.atomic_store(&_global_keyword_lut_initialized, ok)
+		// Re-check under the lock: a thread that saw false before the initializer
+		// finished still enters here after the first one published the table, and
+		// calling keyword_lut_init a second time trips its duplicate-slot assert.
+		if !intrinsics.atomic_load(&_global_keyword_lut_initialized) {
+			ok := keyword_lut_init(&global_keyword_lut)
+			intrinsics.atomic_store(&_global_keyword_lut_initialized, ok)
+		}
 		_global_keyword_spin_unlock()
 	}
 
