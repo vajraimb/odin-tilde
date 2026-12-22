@@ -1476,51 +1476,45 @@ gb_internal cgValue cg_emit_comp_against_nil(cgProcedure *p, TokenKind op_kind, 
 		}
 		break;
 	case Type_Struct:
-		GB_PANIC("TODO(bill): cg_emit_struct_ev");
-		// if (is_type_soa_struct(t)) {
-		// 	Type *bt = base_type(t);
-		// 	if (bt->Struct.soa_kind == StructSoa_Slice) {
-		// 		LLVMValueRef the_value = {};
-		// 		if (bt->Struct.fields.count == 0) {
-		// 			cgValue len = cg_soa_struct_len(p, x);
-		// 			the_value = len.value;
-		// 		} else {
-		// 			cgValue first_field = cg_emit_struct_ev(p, x, 0);
-		// 			the_value = first_field.value;
-		// 		}
-		// 		if (op_kind == Token_CmpEq) {
-		// 			res.value = LLVMBuildIsNull(p->builder, the_value, "");
-		// 			return res;
-		// 		} else if (op_kind == Token_NotEq) {
-		// 			res.value = LLVMBuildIsNotNull(p->builder, the_value, "");
-		// 			return res;
-		// 		}
-		// 	} else if (bt->Struct.soa_kind == StructSoa_Dynamic) {
-		// 		LLVMValueRef the_value = {};
-		// 		if (bt->Struct.fields.count == 0) {
-		// 			cgValue cap = cg_soa_struct_cap(p, x);
-		// 			the_value = cap.value;
-		// 		} else {
-		// 			cgValue first_field = cg_emit_struct_ev(p, x, 0);
-		// 			the_value = first_field.value;
-		// 		}
-		// 		if (op_kind == Token_CmpEq) {
-		// 			res.value = LLVMBuildIsNull(p->builder, the_value, "");
-		// 			return res;
-		// 		} else if (op_kind == Token_NotEq) {
-		// 			res.value = LLVMBuildIsNotNull(p->builder, the_value, "");
-		// 			return res;
-		// 		}
-		// 	}
-		// } else if (is_type_struct(t) && type_has_nil(t)) {
-		// 	auto args = array_make<cgValue>(permanent_allocator(), 2);
-		// 	cgValue lhs = cg_address_from_load_or_generate_local(p, x);
-		// 	args[0] = cg_emit_conv(p, lhs, t_rawptr);
-		// 	args[1] = cg_const_int(p->module, t_int, type_size_of(t));
-		// 	cgValue val = cg_emit_runtime_call(p, "memory_compare_zero", args);
-		// 	cgValue res = cg_emit_comp(p, op_kind, val, cg_const_int(p->module, t_int, 0));
-		// 	return res;
-		// }
+		if (is_type_soa_struct(t)) {
+			// NOTE(odin-tilde): mirror the LLVM backend for #soa structs: an
+			// SOA slice/dynamic compares its first data pointer (or its
+			// len/cap when there are no data fields) against zero. The rest
+			// of the corner (regular struct == nil) falls back to the
+			// runtime memory_compare_zero helper.
+			Type *bt2 = base_type(t);
+			if (bt2->Struct.soa_kind == StructSoa_Slice ||
+			    bt2->Struct.soa_kind == StructSoa_Dynamic) {
+				cgValue the_value = {};
+				if (bt2->Struct.fields.count == 0) {
+					isize n = 0;
+					Type *elem = base_type(bt2->Struct.soa_elem);
+					if (elem->kind == Type_Struct) { n = cast(isize)elem->Struct.fields.count; }
+					else if (elem->kind == Type_Array) { n = cast(isize)elem->Array.count; }
+					else { GB_PANIC("Unreachable"); }
+					i32 idx = cast(i32)n;
+					if (bt2->Struct.soa_kind == StructSoa_Dynamic) { idx += 1; }
+					the_value = cg_emit_struct_ev(p, x, idx);
+				} else {
+					the_value = cg_emit_struct_ev(p, x, 0);
+				}
+				TB_Node *zero = tb_inst_uint(p->func, the_value.node->dt, 0);
+				if (op_kind == Token_CmpEq) {
+					return cg_value(tb_inst_cmp_eq(p->func, the_value.node, zero), t_bool);
+				} else if (op_kind == Token_NotEq) {
+					return cg_value(tb_inst_cmp_ne(p->func, the_value.node, zero), t_bool);
+				}
+			}
+		} else if (is_type_struct(t)) {
+			TEMPORARY_ALLOCATOR_GUARD();
+			auto args = slice_make<cgValue>(temporary_allocator(), 2);
+			cgValue lhs = cg_address_from_load_or_generate_local(p, x);
+			args[0] = cg_emit_conv(p, lhs, t_rawptr);
+			args[1] = cg_const_int(p, t_int, type_size_of(t));
+			cgValue val = cg_emit_runtime_call(p, "memory_compare_zero", args);
+			cgValue res2 = cg_emit_comp(p, op_kind, val, cg_const_int(p, val.type, 0));
+			return cg_emit_conv(p, res2, t_bool);
+		}
 		break;
 	}
 	GB_PANIC("Unknown handled type: %s -> %s", type_to_string(t), type_to_string(bt));
@@ -5287,32 +5281,17 @@ gb_internal cgAddr cg_build_addr_index_expr(cgProcedure *p, Ast *expr) {
 	}
 
 	if (ie->expr->tav.mode == Addressing_SoaVariable) {
-		GB_PANIC("TODO(bill): #soa");
-		// // SOA Structures for slices/dynamic arrays
-		// GB_ASSERT(is_type_pointer(type_of_expr(ie->expr)));
+		// NOTE(odin-tilde): #soa slice/dynamic field indexing; the field is a
+		// multi-pointer value, offset by the index and used as a pointer to
+		// the element type.
+		GB_ASSERT_MSG(is_type_multi_pointer(type_of_expr(ie->expr)), "%s", type_to_string(type_of_expr(ie->expr)));
 
-		// lbValue field = lb_build_expr(p, ie->expr);
-		// lbValue index = lb_build_expr(p, ie->index);
+		cgValue field = cg_build_expr(p, ie->expr);
+		cgValue index = cg_build_expr(p, ie->index);
 
-
-		// if (!build_context.no_bounds_check) {
-		// 	// TODO HACK(bill): Clean up this hack to get the length for bounds checking
-		// 	// GB_ASSERT(LLVMIsALoadInst(field.value));
-
-		// 	// lbValue a = {};
-		// 	// a.value = LLVMGetOperand(field.value, 0);
-		// 	// a.type = alloc_type_pointer(field.type);
-
-		// 	// irInstr *b = &a->Instr;
-		// 	// GB_ASSERT(b->kind == irInstr_StructElementPtr);
-		// 	// lbValue base_struct = b->StructElementPtr.address;
-
-		// 	// GB_ASSERT(is_type_soa_struct(type_deref(ir_type(base_struct))));
-		// 	// lbValue len = ir_soa_struct_len(p, base_struct);
-		// 	// lb_emit_bounds_check(p, ast_token(ie->index), index, len);
-		// }
-		// lbValue val = lb_emit_ptr_offset(p, field, index);
-		// return lb_addr(val);
+		cgValue val = cg_emit_ptr_offset(p, field, index);
+		val.type = alloc_type_pointer(type_deref(val.type, true));
+		return cg_addr(val);
 	}
 
 	GB_ASSERT_MSG(is_type_indexable(t), "%s %s", type_to_string(t), expr_to_string(expr));
