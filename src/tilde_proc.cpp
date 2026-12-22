@@ -1534,10 +1534,17 @@ gb_internal i32 cg_inline_threshold(void) {
 		char const *env = getenv("TILDE_INLINE_MAX_NODES");
 		if (env != nullptr) return atoi(env) == 0 ? -1 : atoi(env);
 		switch (build_context.optimization_level) {
-		case -1: return 0;    // -o:none
+		case -1: return 0;    // -o:none (forced inlines only)
+		// PATCH(odin-tilde, 2026-12-22): tune the inliner budget for compile
+		// time/artifact size on small programs. sculta odin-cli with 600 took
+		// 1.9s / 1.6 MB to compile (LLVM 1.3s / 225 KB); 100 cuts it to ~1.0s /
+		// 0.68 MB with runtime unchanged on the CLI benchmarks. 0 is NOT safe
+		// (-o:minimal with 0 segfaults core:image), 80/100 are the validated
+		// range; aggressive keeps the heavy 600 budget.
 		case 0:  return 80;   // -o:minimal
 		case 1:  return 150;  // -o:size
-		default: return 600;  // -o:speed
+		case 2:  return 100;  // -o:speed
+		default: return 600;  // -o:aggressive
 		}
 	}();
 	return threshold;

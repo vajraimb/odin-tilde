@@ -1003,6 +1003,13 @@ try_cross_linking:;
 					// AArch64 TB backend, so link for arm64 instead.
 					bool tilde_a64 = build_context.metrics.arch == TargetArch_arm64;
 					link_settings = gb_string_appendc(link_settings, tilde_a64 ? "-arch arm64 " : "-arch x86_64 ");
+					// PATCH(odin-tilde): local symbols are not needed in optimized
+					// executables and bloat tilde artifacts (sculta odin-cli:
+					// 963KB -> 809KB at -o:speed, 577KB -> 480KB at -o:minimal).
+					if (build_context.build_mode == BuildMode_Executable &&
+					    !build_context.ODIN_DEBUG && build_context.optimization_level >= 0) {
+						link_settings = gb_string_appendc(link_settings, "-Wl,-x ");
+					}
 				}
 			} else if (build_context.metrics.os == TargetOs_freebsd) {
 				if (build_context.sanitizer_flags & (SanitizerFlag_Address | SanitizerFlag_Memory)) {
