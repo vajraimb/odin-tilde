@@ -1865,11 +1865,10 @@ gb_internal cgValue cg_emit_call(cgProcedure * p, cgValue value, Slice<cgValue> 
 	// the variadic entity). Size the param buffer for the actual arg count.
 	isize params_capacity = proto->param_count;
 	if (pt->c_vararg && pt->variadic) {
-		isize fixed_count = 0;
-		if (pt->params) for (Entity *e : pt->params->Tuple.variables) {
-			if (e->kind == Entity_Variable) fixed_count += 1;
-		}
-		params_capacity += args.count - fixed_count;
+		// PATCH(odin-tilde): each vararg can expand to multiple ABI chunks
+		// (complex128 -> 2, aggregates up to CG_SYSV_MAX_CHUNKS), so reserve
+		// enough and narrow params.count to the final param_index below.
+		params_capacity = proto->param_count + args.count * CG_SYSV_MAX_CHUNKS;
 	}
 	auto params = slice_make<TB_Node *>(temporary_allocator(), params_capacity);
 
@@ -1967,7 +1966,10 @@ gb_internal cgValue cg_emit_call(cgProcedure * p, cgValue value, Slice<cgValue> 
 		TB_PassingRule rule = tb_get_passing_rule_from_dbg(m, dbg, false);
 		cgSysVClass sysv_sc = {};
 		bool sysv_split = false;
-		if (!is_odin_like_cc && cg_sysv_abi_active() && !is_c_vararg_arg && cg_sysv_needs_split(param_type, true)) {
+		if (!is_odin_like_cc && cg_sysv_abi_active() && cg_sysv_needs_split(param_type, true)) {
+			// PATCH(odin-tilde): c_vararg aggregates follow the same C ABI
+			// classification as named parameters (complex128 in a C vararg
+			// must ride xmm0:xmm1, not a 16-byte aggregate).
 			// NOTE(odin-tilde): SysV per-eightbyte register chunks (tilde_abi.cpp)
 			sysv_sc = cg_sysv_classify(param_type, true);
 			sysv_split = true;
@@ -2049,11 +2051,12 @@ gb_internal cgValue cg_emit_call(cgProcedure * p, cgValue value, Slice<cgValue> 
 		GB_ASSERT(ctx_ptr.kind == cgValue_Value);
 		params[param_index++] = ctx_ptr.node;
 	}
-	GB_ASSERT_MSG(param_index == params.count, "%td vs %td\n %s %u %u",
+	GB_ASSERT_MSG(param_index <= params.count, "%td vs %td\n %s %u %u",
 	              param_index, params.count,
 	              type_to_string(type),
 	              proto->return_count,
 	              proto->param_count);
+	params.count = param_index;
 
 	for (TB_Node *param : params) {
 		GB_ASSERT(param != nullptr);
