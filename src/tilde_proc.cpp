@@ -1537,13 +1537,14 @@ gb_internal i32 cg_inline_threshold(void) {
 		case -1: return 0;    // -o:none (forced inlines only)
 		// PATCH(odin-tilde, 2026-12-22): tune the inliner budget for compile
 		// time/artifact size on small programs. sculta odin-cli with 600 took
-		// 1.9s / 1.6 MB to compile (LLVM 1.3s / 225 KB); 100 cuts it to ~1.0s /
-		// 0.68 MB with runtime unchanged on the CLI benchmarks. 0 is NOT safe
-		// (-o:minimal with 0 segfaults core:image), 80/100 are the validated
-		// range; aggressive keeps the heavy 600 budget.
+		// 1.9s / 1.6 MB to compile (LLVM 1.3s / 225 KB); 100-120 cuts it to
+		// ~1.0s / 0.68 MB with runtime unchanged on the CLI benchmarks. 0 is
+		// NOT safe (-o:minimal with 0 segfaults core:image), 150/200 broke
+		// core:nbio; 120 is the fastest validated speed budget (tiny_mnist
+		// -o:speed classification 0.385s -> 0.336s vs 100).
 		case 0:  return 80;   // -o:minimal
 		case 1:  return 150;  // -o:size
-		case 2:  return 100;  // -o:speed
+		case 2:  return 120;  // -o:speed
 		default: return 600;  // -o:aggressive
 		}
 	}();
