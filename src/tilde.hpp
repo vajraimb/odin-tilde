@@ -188,6 +188,12 @@ struct cgControlRegion {
 // built, `p->inline_stack` holds its frame: a `return` in the body stores
 // the results into `results`, runs the body's defers and jumps to `exit`
 // (cg_build_inline_return) instead of emitting a ret.
+struct cgVarUndo {
+	Entity *entity;
+	bool    had;
+	cgAddr  old;
+};
+
 struct cgInlineFrame {
 	cgInlineFrame *prev;
 	Entity *       entity;                   // the inlined callee
@@ -197,6 +203,7 @@ struct cgInlineFrame {
 	isize          base_defer_count;         // p->defer_stack.count at the call site
 	isize          base_context_count;       // p->context_stack.count at the call site
 	isize          base_branch_count;        // p->branch_regions.count at the call site
+	isize          undo_base;                // p->var_undo.count at the call site
 	Type *         saved_type;               // p->type & co are swapped to the callee's
 	TB_FunctionPrototype *saved_proto;
 	isize          saved_split_returns_index;
@@ -262,6 +269,10 @@ struct cgProcedure {
 	bool force_peeps_only;
 
 	cgInlineFrame *inline_stack; // non-null while an inlined callee body is built
+	// NOTE(odin-tilde): transactional variable_map undo log; every set/remove
+	// inside an inlined body is recorded and rolled back on frame exit so
+	// recursive inlining can reuse the same AST entities safely.
+	Array<cgVarUndo> var_undo;
 	isize          inline_cost_used; // summed body cost of everything inlined into this proc
 };
 
@@ -484,6 +495,9 @@ gb_internal cgValue cg_emit_load(cgProcedure *p, cgValue const &ptr, bool is_vol
 gb_internal void    cg_emit_store(cgProcedure *p, cgValue dst, cgValue src, bool is_volatile=false);
 
 gb_internal cgAddr  cg_add_local (cgProcedure *p, Type *type, Entity *e, bool zero_init);
+gb_internal void    cg_var_map_set(cgProcedure *p, Entity *e, cgAddr addr);
+gb_internal void    cg_var_map_remove(cgProcedure *p, Entity *e);
+gb_internal void    cg_var_undo_rollback(cgProcedure *p, isize base);
 gb_internal cgAddr  cg_add_global(cgProcedure *p, Type *type, Entity *e);
 gb_internal cgValue cg_address_from_load_or_generate_local(cgProcedure *p, cgValue value);
 gb_internal cgValue cg_copy_value_to_ptr(cgProcedure *p, cgValue value, Type *original_type, isize min_alignment);

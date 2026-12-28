@@ -985,7 +985,10 @@ gb_internal cgBranchRegions cg_lookup_branch_regions(cgProcedure *p, Ast *ident)
 	GB_ASSERT(ident->kind == Ast_Ident);
 	Entity *e = entity_of_node(ident);
 	GB_ASSERT(e->kind == Entity_Label);
-	for (cgBranchRegions const &b : p->branch_regions) {
+	// latest entry wins: inline frames append their labels (recursive
+	// inlining registers the same AST label again)
+	for (isize i = p->branch_regions.count-1; i >= 0; i--) {
+		cgBranchRegions const &b = p->branch_regions[i];
 		if (b.label == e->Label.node) {
 			return b;
 		}
@@ -1007,7 +1010,8 @@ gb_internal cgTargetList *cg_push_target_list(cgProcedure *p, Ast *label, TB_Nod
 	if (label != nullptr) { // Set label blocks
 		GB_ASSERT(label->kind == Ast_Label);
 
-		for (cgBranchRegions &b : p->branch_regions) {
+		for (isize i = p->branch_regions.count-1; i >= 0; i--) {
+			cgBranchRegions &b = p->branch_regions[i];
 			GB_ASSERT(b.label != nullptr && label != nullptr);
 			GB_ASSERT(b.label->kind == Ast_Label);
 			if (b.label == label) {
@@ -1026,6 +1030,41 @@ gb_internal cgTargetList *cg_push_target_list(cgProcedure *p, Ast *label, TB_Nod
 gb_internal void cg_pop_target_list(cgProcedure *p) {
 	p->target_list = p->target_list->prev;
 }
+gb_internal void cg_var_map_set(cgProcedure *p, Entity *e, cgAddr addr) {
+	if (e == nullptr) return;
+	if (p->inline_stack != nullptr) {
+		cgVarUndo u = {e, false, {}};
+		if (cgAddr *found = map_get(&p->variable_map, e)) {
+			u.had = true;
+			u.old = *found;
+		}
+		array_add(&p->var_undo, u);
+	}
+	map_set(&p->variable_map, e, addr);
+}
+
+gb_internal void cg_var_map_remove(cgProcedure *p, Entity *e) {
+	if (e == nullptr) return;
+	if (p->inline_stack != nullptr) {
+		cgVarUndo u = {e, false, {}};
+		if (cgAddr *found = map_get(&p->variable_map, e)) {
+			u.had = true;
+			u.old = *found;
+		}
+		array_add(&p->var_undo, u);
+	}
+	map_remove(&p->variable_map, e);
+}
+
+gb_internal void cg_var_undo_rollback(cgProcedure *p, isize base) {
+	while (p->var_undo.count > base) {
+		p->var_undo.count -= 1;
+		cgVarUndo u = p->var_undo.data[p->var_undo.count];
+		if (u.had) { map_set(&p->variable_map, u.entity, u.old); }
+		else { map_remove(&p->variable_map, u.entity); }
+	}
+}
+
 gb_internal cgAddr cg_add_local(cgProcedure *p, Type *type, Entity *e, bool zero_init) {
 	GB_ASSERT(type != nullptr);
 
@@ -1059,7 +1098,7 @@ gb_internal cgAddr cg_add_local(cgProcedure *p, Type *type, Entity *e, bool zero
 
 	cgAddr addr = cg_addr(cg_value(local, alloc_type_pointer(type)));
 	if (e) {
-		map_set(&p->variable_map, e, addr);
+		cg_var_map_set(p, e, addr);
 	}
 	return addr;
 }
@@ -1087,7 +1126,7 @@ gb_internal cgAddr cg_add_global(cgProcedure *p, Type *type, Entity *e) {
 
 	cgAddr addr = cg_addr(cg_value(local, alloc_type_pointer(type)));
 	if (e) {
-		map_set(&p->variable_map, e, addr);
+		cg_var_map_set(p, e, addr);
 	}
 	return addr;
 }
@@ -3405,7 +3444,7 @@ gb_internal void cg_build_mutable_value_decl(cgProcedure *p, Ast *node) {
 				    	}
 
 					cgAddr addr = cg_addr(inits[i]);
-					map_set(&p->variable_map, e, addr);
+					cg_var_map_set(p, e, addr);
 					continue;
 				}
 			}

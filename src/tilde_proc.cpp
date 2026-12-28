@@ -143,6 +143,8 @@ gb_internal cgProcedure *cg_procedure_create(cgModule *m, Entity *entity, bool i
 
 	p->control_regions.allocator = a;
 	p->branch_regions.allocator = a;
+	p->var_undo = {};
+	p->var_undo.allocator = a;
 
 	map_init(&p->variable_map);
 	map_init(&p->soa_values_map);
@@ -241,6 +243,8 @@ gb_internal cgProcedure *cg_procedure_recreate(cgModule *m, Entity *entity, TB_F
 	p->context_stack.allocator = a;
 	p->control_regions.allocator = a;
 	p->branch_regions.allocator = a;
+	p->var_undo = {};
+	p->var_undo.allocator = a;
 	map_init(&p->variable_map);
 	map_init(&p->soa_values_map);
 
@@ -286,6 +290,8 @@ gb_internal cgProcedure *cg_procedure_create_dummy(cgModule *m, String const &li
 
 	p->control_regions.allocator = a;
 	p->branch_regions.allocator = a;
+	p->var_undo = {};
+	p->var_undo.allocator = a;
 
 	map_init(&p->variable_map);
 	map_init(&p->soa_values_map);
@@ -374,7 +380,7 @@ gb_internal void cg_push_context_onto_stack_from_implicit_parameter(cgProcedure 
 	// context machinery and clobber the caller-visible context
 	// (inner scopes leaked writes to outer scopes).
 	addr.kind = cgAddr_Context;
-	map_set(&p->variable_map, e, addr);
+	cg_var_map_set(p, e, addr);
 
 
 	cgContextData *cd = array_add_and_get(&p->context_stack);
@@ -749,7 +755,7 @@ gb_internal void cg_procedure_begin(cgProcedure *p) {
 		}
 		cgAddr addr = cg_addr(local);
 		if (e) {
-			map_set(&p->variable_map, e, addr);
+			cg_var_map_set(p, e, addr);
 		}
 	}
 
@@ -1579,6 +1585,7 @@ gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *pro
 	bool has_loop = (cached & cgInline_HasLoop) != 0;
 
 	isize depth = 0;
+	bool recursive = false;
 	// the procedure being built is the bottom of the chain (the outermost
 	// frame's caller — p->entity itself is swapped inside frames): its own
 	// body may not be spliced into itself (the frame would rebind its
@@ -1587,7 +1594,7 @@ gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *pro
 	// karatsuba -> internal_int_mul -> karatsuba.
 	Entity *top_entity = p->entity;
 	for (cgInlineFrame *f = p->inline_stack; f != nullptr; f = f->prev) {
-		if (f->entity == proc_entity) return false;
+		if (f->entity == proc_entity) recursive = true;
 		depth += 1;
 		top_entity = f->outer_entity;
 	}
@@ -1598,7 +1605,15 @@ gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *pro
 	if (threshold < 0) return false;
 	// deeper levels and fuller callers take progressively less
 	i32 limit = force ? gb_max(threshold * 4, cgInline_ForceLimit) : threshold;
-	if (limit <= 0 || cost > limit / (1 + depth)) return false;
+	// PATCH(odin-tilde, 2026-12-28): @(cold) callees are demoted unless #force_inline.
+	if (!force && (proc_entity->flags & EntityFlag_Cold)) { limit /= 4; }
+	// PATCH(odin-tilde, 2026-12-28): recursive callees get a slightly
+	// higher depth budget so a one-level recursive helper (tiny_mnist g
+	// cost 114) can be inlined inside its own body; non-recursive depth 1
+	// keeps the old half-budget (larger non-recursive depth-1 inlining
+	// regressed core:nbio). Deeper levels still halve.
+	i32 depth_div = 1 + (recursive ? depth/2 : depth);
+	if (limit <= 0 || cost > limit / depth_div) return false;
 	if (p->inline_cost_used + cost > gb_max(limit * 24, 4000)) return false;
 	// PATCH(odin-tilde, 2026-12-11): hard cap on the caller's IR size. The AST
 	// cost budget is a poor proxy for TB size once loop/switch bodies are
@@ -1666,6 +1681,7 @@ gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *pro
 	for_array(i, frame.results) frame.results[i] = {};
 	frame.base_defer_count    = p->defer_stack.count;
 	frame.base_branch_count   = p->branch_regions.count;
+	frame.undo_base           = p->var_undo.count;
 	frame.saved_type          = p->type;
 	frame.saved_proto         = p->proto;
 	frame.saved_split_returns_index = p->split_returns_index;
@@ -1719,18 +1735,6 @@ gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *pro
 		array_add(&p->branch_regions, bb);
 	}
 
-	// what the frame rebinds, to put back when it is done
-	struct cgInlineBinding { Entity *entity; bool had; cgAddr old; };
-	auto bindings = array_make<cgInlineBinding>(temporary_allocator(), 0, params.count + results.count);
-	auto bind = [p, &bindings](Entity *e) {
-		cgInlineBinding b = {e, false, {}};
-		if (cgAddr *found = map_get(&p->variable_map, e)) {
-			b.had = true;
-			b.old = *found;
-		}
-		array_add(&bindings, b);
-	};
-
 	// a missing parameter's default is the caller's, at the call site, like
 	// cg_build_call_expr_internal does it (#caller_location above all)
 	bool is_odin_like_cc = is_calling_convention_odin(pt->calling_convention);
@@ -1747,14 +1751,13 @@ gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *pro
 			indirect = false;
 		}
 
-		bind(e);
 		if (indirect) {
 			// by-reference aggregate, as cg_procedure_begin receives it: a
 			// body that never writes it reads the caller's memory through
 			// the incoming pointer, anything else gets a copy
 			cgValue arg_ptr = cg_address_from_load_or_generate_local(p, a);
 			if (!cg_indirect_param_written(body, e)) {
-				map_set(&p->variable_map, e, cg_addr(cg_value(arg_ptr.node, alloc_type_pointer(e->type))));
+				cg_var_map_set(p, e, cg_addr(cg_value(arg_ptr.node, alloc_type_pointer(e->type))));
 			} else {
 				cgAddr addr = cg_add_local(p, e->type, e, false);
 				isize size = type_size_of(e->type);
@@ -1780,7 +1783,6 @@ gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *pro
 	// built, folded and rebuilt every round (fmt@fmt_arg never settled).
 	for_array(i, results) {
 		Entity *e = results[i];
-		bind(e);
 		cgAddr var = cg_add_local(p, e->type, e, pt->has_named_results);
 		if (e->Variable.param_value.kind != ParameterValue_Invalid) {
 			cgValue c = cg_handle_param_value(p, e->type, e->Variable.param_value, e->token.pos);
@@ -1810,10 +1812,7 @@ gb_internal bool cg_try_build_inline_call(cgProcedure *p, Ast *expr, Entity *pro
 	p->defer_stack.count = frame.base_defer_count;
 	p->context_stack.count = frame.base_context_count;
 	p->inline_cost_used += cost;
-	for (cgInlineBinding const &b : bindings) {
-		if (b.had) { map_set(&p->variable_map, b.entity, b.old); }
-		else { map_remove(&p->variable_map, b.entity); }
-	}
+	cg_var_undo_rollback(p, frame.undo_base);
 
 	*out = {};
 	if (results.count == 1) {
