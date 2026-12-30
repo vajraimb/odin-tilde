@@ -1019,12 +1019,12 @@ gb_internal void cg_add_procedure_to_queue(cgProcedure *p) {
 	if (p == nullptr) {
 		return;
 	}
-	cgModule *m = p->module;
-	if (m->do_threading) {
-		thread_pool_add_task(cg_procedure_generate_worker_proc, p);
-	} else {
-		array_add(&m->single_threaded_procedure_queue, p);
-	}
+	// PATCH(odin-tilde, 2026-12-29): AST/TB-graph building stays on the main
+	// thread (shared Odin maps, caches and deterministic naming); only the
+	// independent TB optimization + codegen stage is dispatched to workers by
+	// cg_procedure_end. This removes cross-thread races in frontend/codegen
+	// shared state while keeping the expensive backend parallel.
+	array_add(&p->module->single_threaded_procedure_queue, p);
 }
 
 gb_internal cgValue cg_find_runtime_value(cgModule *m, String const &name) {
@@ -1184,7 +1184,10 @@ gb_internal bool cg_generate_code(Checker *c, LinkerData *linker_data) {
 		cg_add_foreign_library_path(m, e);
 	}
 
-	m->do_threading = false;
+	// PATCH(odin-tilde, 2026-12-29): deterministic parallel procedure
+	// optimization/codegen on by default; TILDE_NO_THREADING=1 or
+	// -thread-count:1 forces the serial path.
+	m->do_threading = getenv("TILDE_NO_THREADING") == nullptr && build_context.thread_count > 1;
 
 	// NOTE(odin-tilde): establish the deterministic entity order before any
 	// naming or emission happens (see entity_ranks/entity_ordinals).
@@ -1242,13 +1245,11 @@ gb_internal bool cg_generate_code(Checker *c, LinkerData *linker_data) {
 	}
 
 	isize single_threaded_drained = 0;
-	if (!m->do_threading) {
-		for (isize i = 0; i < m->single_threaded_procedure_queue.count; i++) {
-			cgProcedure *p = m->single_threaded_procedure_queue[i];
-			cg_procedure_generate(p);
-		}
-		single_threaded_drained = m->single_threaded_procedure_queue.count;
+	for (isize i = 0; i < m->single_threaded_procedure_queue.count; i++) {
+		cgProcedure *p = m->single_threaded_procedure_queue[i];
+		cg_procedure_generate(p);
 	}
+	single_threaded_drained = m->single_threaded_procedure_queue.count;
 
 	thread_pool_wait();
 
@@ -1316,11 +1317,9 @@ gb_internal bool cg_generate_code(Checker *c, LinkerData *linker_data) {
 	// Drain anything queued after the main wait, otherwise those functions
 	// are exported with no body (NULL TB_Function.output) and the x64
 	// emitter dereferences it in emit_call_patches.
-	if (!m->do_threading) {
-		for (isize i = single_threaded_drained; i < m->single_threaded_procedure_queue.count; i++) {
-			cgProcedure *p = m->single_threaded_procedure_queue[i];
-			cg_procedure_generate(p);
-		}
+	for (isize i = single_threaded_drained; i < m->single_threaded_procedure_queue.count; i++) {
+		cgProcedure *p = m->single_threaded_procedure_queue[i];
+		cg_procedure_generate(p);
 	}
 	thread_pool_wait();
 

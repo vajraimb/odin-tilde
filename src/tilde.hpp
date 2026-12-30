@@ -306,6 +306,7 @@ struct cgModule {
 	PtrMap<Entity *, u64> entity_ordinals;
 	Array<Entity *>       entities_sorted;
 
+	RecursiveMutex proc_create_mutex; // serializes lazy/dummy procedure creation under parallel codegen
 	RecursiveMutex debug_type_mutex;
 	PtrMap<Type *, TB_DebugType *> debug_type_map;
 	PtrMap<Type *, TB_DebugType *> proc_debug_type_map; // not pointer to

@@ -75,6 +75,8 @@ gb_internal TB_FunctionPrototype *cg_procedure_type_as_prototype(cgModule *m, Ty
 
 gb_internal cgProcedure *cg_procedure_create(cgModule *m, Entity *entity, bool ignore_body) {
 	GB_ASSERT(entity != nullptr);
+	mutex_lock(&m->proc_create_mutex);
+	defer (mutex_unlock(&m->proc_create_mutex));
 	GB_ASSERT(entity->kind == Entity_Procedure);
 	// A bodyless objc import is a message send, not a function we compile.
 	bool objc_import = false;
@@ -93,12 +95,20 @@ gb_internal cgProcedure *cg_procedure_create(cgModule *m, Entity *entity, bool i
 	cgProcedure *p = nullptr;
 	{
 		StringHashKey key = string_hash_string(link_name);
+		cgValue found_val = {};
+		bool found_any = false;
+		rw_mutex_lock(&m->values_mutex);
 		cgValue *found = string_map_get(&m->members, key);
-		if (found) {
-			cg_add_entity(m, entity, *found);
-			rw_mutex_lock(&m->values_mutex);
-			p = string_map_must_get(&m->procedures, key);
-			rw_mutex_unlock(&m->values_mutex);
+		if (found != nullptr) {
+			found_val = *found;
+			found_any = true;
+			cgProcedure **proc_found = string_map_get(&m->procedures, key);
+			if (proc_found != nullptr) { p = *proc_found; }
+		}
+		rw_mutex_unlock(&m->values_mutex);
+		if (found_any) {
+			cg_add_entity(m, entity, found_val);
+			GB_ASSERT(p != nullptr);
 			if (!ignore_body && p->func != nullptr) {
 				return nullptr;
 			}
@@ -1108,6 +1118,11 @@ gb_internal cgValue cg_find_procedure_value_from_entity(cgModule *m, Entity *e) 
 	e = strip_entity_wrapping(e);
 	GB_ASSERT(e != nullptr);
 	GB_ASSERT(e->kind == Entity_Procedure);
+
+	// PATCH(odin-tilde, 2026-12-29): keep the lookup + lazy create + recheck
+	// atomic across parallel codegen threads.
+	mutex_lock(&m->proc_create_mutex);
+	defer (mutex_unlock(&m->proc_create_mutex));
 
 	cgValue *found = nullptr;
 	rw_mutex_shared_lock(&m->values_mutex);

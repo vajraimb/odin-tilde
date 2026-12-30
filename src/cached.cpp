@@ -217,6 +217,18 @@ Array<String> cache_gather_files(Checker *c) {
 		array_add(&files, cache->path);
 	}
 
+	// PATCH(odin-tilde, 2026-12-29): include the compiler binary in the
+	// cache manifest so rebuilding tilde/TB invalidates -internal-cached
+	// entries (the cache stores a finished executable).
+#if defined(GB_SYSTEM_WINDOWS)
+	String odin_bin = concatenate_strings(permanent_allocator(), build_context.ODIN_ROOT, str_lit("/odin.exe"));
+#else
+	String odin_bin = concatenate_strings(permanent_allocator(), build_context.ODIN_ROOT, str_lit("/odin"));
+#endif
+	if (gb_file_exists(alloc_cstring(temporary_allocator(), odin_bin))) {
+		array_add(&files, odin_bin);
+	}
+
 	array_sort(files, string_cmp);
 
 	return files;
